@@ -103,6 +103,17 @@ function New-TeamsEnvironment([string]$InputFault = '', [switch]$WithAssets, [st
                 $model.Uploads.allocation = @{ Parent = $id; Name = [uri]::UnescapeDataString($Matches[1]) }
                 return @{ uploadUrl = 'https://example.sharepoint.com/upload?sig=private'; expirationDateTime = [DateTimeOffset]::UtcNow.AddHours(1).ToString('o'); nextExpectedRanges = @('0-') }
             }
+            if ($tail -match '^:/([^/]+):/content\?@microsoft\.graph\.conflictBehavior=fail$' -and $Method -ceq 'PUT') {
+                if ($RawBody -isnot [byte[]]) { throw 'Simple upload must send a real byte array.' }
+                $item = @{
+                    id = 'asset'; name = [uri]::UnescapeDataString($Matches[1]); size = $RawBody.Length
+                    eTag = 'file-v1'; cTag = 'content-v1'; parentReference = @{ id = $id; driveId = 'drive' }
+                    webUrl = 'https://example.sharepoint.com/files/actual&metrics.xlsx'
+                    file = @{ hashes = @{ sha256Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($RawBody)).ToLowerInvariant() } }
+                }
+                $model.Items[$item.id] = $item
+                return Copy-TeamsValue $item
+            }
             if ($tail -eq '/permissions') { return @{ value = @(@{ roles = @('owner'); grantedToV2 = @{ user = @{ id = $model.Ids.Presenter } } }) } }
             return Copy-TeamsValue $model.Items[$id]
         }
@@ -556,18 +567,24 @@ try {
             } finally { Close-SeedSession $fresh.Session }
         } finally { Close-SeedSession $e.Session }
     }
-    Test-Case 'Teams visible name is the scenario title plus a short run suffix and only the description keeps the full ownership marker' {
+    Test-Case 'Teams uses exact scenario and channel names with natural nonempty descriptions' {
         $e = New-TeamsEnvironment
         try {
             $a = Get-TeamsTestAdapter $e
-            $ns = Get-SeedFingerprint @{ context = $e.Context; runId = 'training01' }
             $body = $a.Requests[0].Body
-            Assert-Equal $body.displayName ($e.Scenario.scenario.title + ' [' + $ns.Substring(0, 8) + ']')
-            Assert-Equal $body.description "M365Seed:$ns"
+            Assert-Equal $body.displayName $e.Scenario.scenario.title
+            Assert-Equal $body.description $e.Scenario.scenario.title
+            Assert-True (-not [string]::IsNullOrWhiteSpace($body.description))
+            foreach ($channel in @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'Channel' })) {
+                Assert-Equal $channel.TeamsScope.Body.description $channel.TeamsScope.Body.displayName
+                Assert-True (-not [string]::IsNullOrWhiteSpace($channel.TeamsScope.Body.description))
+            }
             $r = Start-TeamsTestRun $e $a
             Assert-True $r.Output.Verified
             Assert-Equal $e.Model.Group.displayName $body.displayName
+            Assert-Equal $e.Model.Group.description $body.description
             Assert-Equal $e.Model.Team.displayName $body.displayName
+            Assert-Equal $e.Model.Team.description $body.description
             Assert-Equal $r.Output.Team.displayName $body.displayName
             Assert-Equal $r.Output.ResourceLinkIndex[0].displayName $body.displayName
             Assert-True ($e.Model.Team.displayName -notmatch 'Demo|M365Seed')
@@ -590,7 +607,7 @@ try {
         try {
             $a = Get-TeamsTestAdapter $e
             $name = $a.Requests[0].Body.displayName
-            Assert-Equal $name.Length 211
+            Assert-Equal $name.Length 200
             $null = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
             $lookups = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'GET' -and $_.Path.StartsWith('/groups?') })
             Assert-True ($lookups.Count -gt 0) 'The new namespace must be proven absent through the groups lookup.'

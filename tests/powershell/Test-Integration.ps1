@@ -209,6 +209,17 @@ function New-ExistingIntegrationEnvironment([int]$Count = 2, [string]$PackFile =
     $e.Trace = $trace; $e.Selection = 'all'
     return $e
 }
+function New-DirectExistingIntegrationEnvironment([int]$Count = 2) {
+    $e = New-ExistingIntegrationEnvironment -Count $Count
+    $pack = Read-SeedConsoleJson $e.Config.personas.packPath
+    foreach ($person in @($pack.people)) {
+        $person.Remove('profile'); $person.Remove('managerRef')
+    }
+    $pack | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.Config.personas.packPath -Encoding utf8
+    $e.Config.personas.bindingPath = Join-Path $e.Folder 'fresh-private\fixture.binding.json'
+    $e.Config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.ConfigPath -Encoding utf8
+    return $e
+}
 function Initialize-ExistingIntegrationPersonas($E, [switch]$AllowFailure) {
     $terminal = [SeedTestHost]::new()
     $terminal.Terminal.Answers.Add('')
@@ -433,6 +444,57 @@ try {
         Assert-ConsoleExit $verified 0; Assert-IntegrationNoWrites $e
         Assert-Equal (Get-FileHash -LiteralPath $r.Summary.Reports.Journal).Hash $journalHash
         Assert-Equal (Get-FileHash -LiteralPath $e.Config.personas.bindingPath).Hash $bindingHash
+    }
+    Test-Case 'integration Existing zero-change direct mode completes Storage Outlook Teams and Verify without private binding' {
+        $e = New-DirectExistingIntegrationEnvironment 2
+        Connect-IntegrationModels $e
+        $bindingParent = Split-Path $e.Config.personas.bindingPath -Parent
+        Assert-True (-not (Test-Path -LiteralPath $bindingParent))
+        $pre = Invoke-IntegrationRun $e Preflight
+        Assert-ConsoleExit $pre 0; Assert-IntegrationNoWrites $e
+        Assert-Equal $pre.Summary.Identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
+        Assert-Equal $pre.Summary.Identity.Roles.Analyst.AccountSource 'Existing'
+        Assert-True (-not (Test-Path -LiteralPath $bindingParent))
+        Assert-True (-not (Test-Path -LiteralPath $e.Storage.StatePath))
+        $run = Invoke-IntegrationRun $e RunAll
+        Assert-ConsoleExit $run 0
+        Assert-Equal $run.Summary.Status 'Completed'
+        Assert-IntegrationNoPersonaWrites $e
+        Assert-Equal $e.Model.Users[$e.Model.Ids.bob].Profile.companyName $null
+        Assert-Equal $e.Model.Users[$e.Model.Ids.bob].Profile.officeLocation $null
+        Assert-Equal @($e.Outlook.Sent.Actor | Sort-Object -Unique).Count 2
+        Assert-Equal @($e.Teams.Messages.Values.from.user.id | Sort-Object -Unique).Count 2
+        Assert-True $e.Teams.CompletedTeam
+        Assert-True (@($e.Storage.Items.Values | Where-Object { $_.ContainsKey('Bytes') }).Count -ge 2)
+        $state = Read-SeedConsoleJson $e.Storage.StatePath
+        Assert-Equal $state.status 'Completed'
+        Assert-Equal @($state.results | Where-Object status -ne Verified).Count 0
+        Assert-True (-not (Test-Path -LiteralPath $e.Config.personas.bindingPath))
+        Assert-True (-not (Test-Path -LiteralPath ($e.Config.personas.bindingPath + '.journal.json')))
+        Assert-True (-not (Test-Path -LiteralPath $bindingParent))
+        $e.AppLedger.Clear()
+        $verify = Invoke-IntegrationRun $e Verify
+        Assert-ConsoleExit $verify 0; Assert-IntegrationNoWrites $e
+        Assert-Equal $verify.Summary.Identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
+    }
+    Test-Case 'integration Existing direct mode blocks persona requests and residual journal without writes' {
+        foreach ($field in @('profile','managerRef')) {
+            $e = New-DirectExistingIntegrationEnvironment 2
+            $pack = Read-SeedConsoleJson $e.Config.personas.packPath
+            if ($field -eq 'profile') { $pack.people[0].profile = @{ jobTitle = 'Lead' } }
+            else { $pack.people[0].managerRef = 'bob' }
+            $pack | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.Config.personas.packPath -Encoding utf8
+            Connect-IntegrationModels $e
+            $r = Invoke-IntegrationRun $e Preflight
+            Assert-ConsoleExit $r 2; Assert-Equal $r.Summary.ErrorCode 'Seed.Binding.Missing'; Assert-IntegrationNoWrites $e
+            Assert-True (-not (Test-Path -LiteralPath (Join-Path $e.Folder 'runs\training01\prepared')))
+        }
+        $e = New-DirectExistingIntegrationEnvironment 2
+        $null = New-Item -ItemType Directory -Path (Split-Path $e.Config.personas.bindingPath -Parent) -Force
+        [IO.File]::WriteAllText($e.Config.personas.bindingPath + '.journal.json', '{}')
+        Connect-IntegrationModels $e
+        $r = Invoke-IntegrationRun $e Preflight
+        Assert-ConsoleExit $r 2; Assert-True ($r.Summary.ErrorCode -match '^Seed\.(Input\.File|Binding\.Context)$'); Assert-IntegrationNoWrites $e
     }
     Test-Case 'integration Existing batch size is the explicit selection: one, four and the public sample pack all bind exactly their selected people' {
         foreach ($count in @(1, 4)) {

@@ -30,7 +30,7 @@ BUILDER_VERSION = "1.0.0"
 
 def make_workbook(book):
     wb = Workbook()
-    wb.properties.creator = "M365DataGenerator"
+    wb.properties.creator = ""
     wb.properties.created = wb.properties.modified = datetime(2020, 1, 1)
     for index, sheet in enumerate(book["sheets"]):
         ws = wb.active if index == 0 else wb.create_sheet()

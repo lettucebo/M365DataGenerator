@@ -139,6 +139,21 @@ InspectUsers 是唯讀inventory；輸出包含私人身分資料，不貼AI。`I
 
 ### Existing
 
+Existing 有兩條路徑：
+
+- **零修改直讀**：Scenario 引用的每位 persona 都省略 `profile`，且
+  `managerRef` 為 null 或省略；private config 的 `accountMappings` 已精確指向要使用的既有 UPN，
+  且 binding／journal 都不存在。可略過 `InitializePersonas`，RunAll 會以 GET
+  直接解析啟用的 Member 與實際 profile／manager，不改帳號、主管或建 binding。
+  即使 binding 的上層 `private\` 尚未存在也可。
+- **要改 profile／manager**：使用下列 `InitializePersonas` 完整 preview、確認、
+  寫入與 read-back 流程，先產生 `ConfiguredExisting` binding。
+
+零修改直讀也拒絕綁定到 Presenter、重複 UPN／object ID，
+以及任何 binding／`.journal.json` 殘留；pack 一旦替任一被引用 persona 宣告
+profile 或非 null manager，就必須先初始化。流程對既有 nullable profile 欄位保留
+`null`，不補預設值。
+
 1. **帳號對應（唯讀）**：先對 `accountMappings` 的每個 UPN 精確讀取。存在就沿用，不因姓名不同而換人；只有確認 **404** 且尚未綁定時，才用 public `identityHint` 的完整姓名／alias 做有界 GET 精確查找（OData 字串逸出、每頁最多 20 筆；403、逾時或讀取失敗不是「不存在」，直接停止，不配對）。精確查找結果會合併所有頁與兩種提示：**只有一位完整、合格（啟用的雲端 Member、非 Presenter／操作員、本批不重複）的精確匹配**時，才是「提議」，並列在整批預覽內；多筆（含第二頁才出現的同名）、只有相似姓名、找不到、或唯一匹配不合格時，**不自動挑人**，改由本機**一次**列出受限（最多 20 筆）的候選，你輸入號碼，或用 `replace:<精確 UPN>` 指定另一位（標 `UserSelectedReplacement`；替代者保留自己的真實姓名與照片，不冒充原人物）。查無匹配不證明帳號已被刪除；沒有 hint 的通用 pack 也用同一個 `replace:<精確 UPN>` 輸入。選人只決定身分，**不是寫入同意**；不選或取消即零寫入停止。已有完成 binding 的初始化不再依名稱重配。
 2. **整批唯讀檢查**：對解析後的**全部 N 位**以固定 object ID 讀回，必須是啟用的雲端 Member（Guest、同步帳號、停用、Presenter／操作員一律 Block）。**不檢查也不修改目標帳號的目錄角色或 PIM**：持有角色不是拒絕條件，若 Graph 伺服器端仍拒絕（403／租用戶 policy）會如實停止。同時驗證主管關係（含外部既有鏈的循環；主管不存在、未被選入或形成循環才 Block）與將存入 binding 的 snapshot；有任一人 Block，其他人也不寫入。
 3. **提醒與完整 diff**：檢查完成後、確認前，共用的 renderer 先顯示修改警告與 `原指定帳號 → 實際帳號`（方法為 `ExactUpn`／`UniqueExactHint`／`UserSelectedCandidate`／`UserSelectedReplacement`），再逐人列 `Before → After`（包括只改 manager）；沒有任何變更時顯示「將沿用既有人員，不修改 profile」，不顯示修改警告。有 Block 時只顯示阻擋原因，不提供確認。實際 UPN／Before／After 與候選只在本機顯示，不貼 AI；自動化輸出只含邏輯人物、變更欄位名稱、解析方法與計數、人數與安全錯誤碼。
@@ -157,9 +172,16 @@ pwsh -NoProfile -File .\Invoke-M365Demo.ps1 -Mode Preflight -ConfigPath .\config
 pwsh -NoProfile -File .\Invoke-M365Demo.ps1 -Mode RunAll -ConfigPath .\config.json -PackPath .\examples\rich-training\scenario.json -PersonaPackPath .\personas\company-24\personas.json
 ```
 
-Preflight的**遠端請求是唯讀**，仍有認證、完整驗證及本機prepared／報告寫入；不是離線dry-run。RunAll認證後檢查binding與選用服務、驗證來源、建立／精確比對prepared、列全域Create／Skip／Block與副作用，確認後依序上傳檔案、寄信、匯入新Team（名稱是 `scenario.title` 加 8 碼 run 後綴）並完成migration，最後讀回Verify。
+Preflight的**遠端請求是唯讀**，仍有認證、完整驗證及本機prepared／報告寫入；不是離線dry-run。RunAll認證後檢查binding與選用服務、驗證來源、建立／精確比對prepared、列全域Create／Skip／Block與副作用，確認後依序上傳檔案、寄出來源中的精確主旨、匯入顯示名稱為 `scenario.title` 的新Team並完成migration，最後讀回Verify。
 
-範例的 scenario 與 persona pack **必須成對**（scenario 的 `personaPackId` 等於 pack 的 `packId`），RunAll 只消費已完成、可驗證的 binding：
+Existing 零修改直讀可直接以同一 config／pack／scenario 執行 `RunAll`；Preflight
+仍可先做唯讀檢查。建立內容前只需既有的精確 `-ConfirmTarget`。倉庫現有
+`m365-sample`／`existing-template` 含 profile／manager 目標，仍應走初始化；要直讀時
+需使用專門的零修改 pack，不可只對既有範例省略 `InitializePersonas`。
+
+範例的 scenario 與 persona pack **必須成對**（scenario 的 `personaPackId` 等於 pack 的 `packId`）。
+RunAll 使用已完成、可驗證的 binding；符合零修改資格且 binding／journal 都不存在的
+Existing pack 則可直接唯讀解析：
 
 | scenario | persona pack | 來源 |
 |---|---|---|
@@ -171,9 +193,15 @@ Preflight的**遠端請求是唯讀**，仍有認證、完整驗證及本機prep
 
 RunAll不呼叫InitializePersonas。**真實寄信不可當作可撤回的測試**；郵件作者是真實受管persona，Presenter每封收件。Teams是新建private Team的歷史匯入，不接管任意現存Team。看到任何Block，整批不核准，不讓其他工作負載先寫。
 
-Team顯示名稱就是 scenario 的 `title` 加 ` [8碼 run 後綴]`，沒有固定的「Demo Team」前綴，所以 `title` 要寫成你希望 Presenter 看到的自然名稱：1–200 字、前後無空白、不含控制／格式／行分隔字元；不合規會在任何寫入前以 `Seed.Input.TeamName` 停止，工具不會改寫或截斷。SharePoint 另建的文件庫固定叫 `Project Documents`，同一 site 的 List 不可使用相同名稱（忽略大小寫與前後空白），否則在寫入前以 `Seed.Storage.Collision` 停止。
+Team 顯示名稱與 description 都是 scenario 的精確 `title`，沒有固定前綴或 run 後綴，所以
+`title` 要寫成你希望 Presenter 看到的自然名稱：1–200 字、前後無空白、不含控制／格式／
+行分隔字元；不合規會在任何寫入前以 `Seed.Input.TeamName` 停止，工具不會改寫或截斷。
+custom channel 的 description 使用自然的 `displayName`。SharePoint Group 使用 `site.alias`
+作為 `mailNickname`，Group／文件庫／Lists 的 description 使用各自自然名稱；另建的文件庫固定叫
+`Project Documents`，同一 site 的 List 不可使用相同名稱（忽略大小寫與前後空白），否則在寫入前
+以 `Seed.Storage.Collision` 停止。
 
-互動執行確認精確 `tenantId/runId`；`-NonInteractive` 只是無stdin／結束不等待，**不是同意**。InitializePersonas 仍拒絕 production NonInteractive，因必須由本人預覽／確認；InspectUsers 可唯讀 NonInteractive。內容寫入仍需當次 `-ConfirmTarget`，不要讓 AI 代填確認值。
+互動執行確認精確 `tenantId/runId`；`-NonInteractive` 只是無stdin／結束不等待，**不是同意**。InitializePersonas 仍拒絕 production NonInteractive，因必須由本人預覽／確認；InspectUsers 可唯讀 NonInteractive。內容寫入仍需當次 `-ConfirmTarget`；不要讓 AI 代填確認值。
 
 已完成run的唯讀檢查：
 
@@ -183,7 +211,12 @@ pwsh -NoProfile -File .\Invoke-M365Demo.ps1 -Mode Verify -ConfigPath .\config.js
 
 需原本完整prepared與journal，重新讀回精確內容／作者／收件／關聯／會員／資產。Unknown／Partial／pending或來源漂移不resume、不force、不重寄、不刪遠端資源作補救；保留報告供有權人員判讀。
 
-升級舊版後：`generator\build_scenario.py` 的 bytes 納入 `builderFingerprint`，本次更新（移除 workbook 固定 description、Team／文件庫可見名稱改版）會使舊 builder 建立的 `runs\<runId>\prepared` 與其 journal 不再相符，Preflight／RunAll／Verify 會在任何內容寫入前停止（`Seed.Input.Prepared`）。工具不覆寫、不修復、不刪除舊目錄，也不會自動更換 `runId`；要用新版匯入，請自行指定新的 `runId`；要驗證舊 run，只能用建立它的舊版程式碼與原 prepared／journal。
+升級舊版後：`generator\build_scenario.py` 的 bytes 納入 `builderFingerprint`，本次更新
+（清空 workbook 固定 creator／description、移除 Outlook／Team marker、改用自然 SharePoint
+profile）會使舊 builder 建立的 `runs\<runId>\prepared` 與其 journal 不再相符，
+Preflight／RunAll／Verify 會在任何內容寫入前停止（`Seed.Input.Prepared`）。工具不覆寫、
+不修復、不刪除舊目錄，也不會自動更換 `runId`；要用新版匯入，請自行指定新的 `runId`；
+要驗證舊 run，只能用建立它的舊版程式碼與原 prepared／journal。
 
 ## 6. 完成畫面：直接開 site／Lists，不從信中找入口
 

@@ -5,6 +5,43 @@ foreach ($file in @('Seed-OneDriveOwnership.ps1', 'Invoke-SeedSharePoint.ps1', '
     if (Test-Path -LiteralPath $path) { . $path }
 }
 function Copy-StorageValue($v) { $v | ConvertTo-Json -Depth 100 | ConvertFrom-Json -AsHashtable -DateKind String }
+function New-StorageZipBytes($Entries) {
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
+        try {
+            foreach ($entry in $Entries.GetEnumerator()) {
+                $output = $archive.CreateEntry($entry.Key, [IO.Compression.CompressionLevel]::Optimal).Open()
+                try { $bytes = [Text.Encoding]::UTF8.GetBytes([string]$entry.Value); $output.Write($bytes, 0, $bytes.Length) } finally { $output.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+        return ,([byte[]]$stream.ToArray())
+    } finally { $stream.Dispose() }
+}
+function Add-StorageZipEntry([byte[]]$Bytes, [string]$Name, [string]$Content) {
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $stream.Write($Bytes, 0, $Bytes.Length); $stream.Position = 0
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Update, $true)
+        try {
+            $output = $archive.CreateEntry($Name, [IO.Compression.CompressionLevel]::Optimal).Open()
+            try { $entryBytes = [Text.Encoding]::UTF8.GetBytes($Content); $output.Write($entryBytes, 0, $entryBytes.Length) } finally { $output.Dispose() }
+        } finally { $archive.Dispose() }
+        return ,([byte[]]$stream.ToArray())
+    } finally { $stream.Dispose() }
+}
+function Get-StorageZipEntryBytes([byte[]]$Bytes, [string]$Name) {
+    $stream = [IO.MemoryStream]::new($Bytes, $false)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
+        try {
+            $entry = $archive.GetEntry($Name)
+            if ($null -eq $entry) { throw "Missing ZIP entry $Name." }
+            $input = $entry.Open(); $output = [IO.MemoryStream]::new()
+            try { $input.CopyTo($output); return ,([byte[]]$output.ToArray()) } finally { $input.Dispose(); $output.Dispose() }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function Invoke-StoragePendingRead($Model, [string]$Stage) {
     if (-not $Model.PendingReads.ContainsKey($Stage)) { return }
     $pending = $Model.PendingReads[$Stage]
@@ -14,9 +51,16 @@ function Invoke-StoragePendingRead($Model, [string]$Stage) {
         throw (New-GraphStubError $pending.Status)
     }
 }
-function New-StorageEnvironment([string]$ListDisplayName = '') {
+function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePointDocx) {
     $dir = Join-Path $storageScratch ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
+    if ($SharePointDocx) {
+        $docxBytes = New-StorageZipBytes @{
+            '[Content_Types].xml' = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+            'word/document.xml' = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Property promotion test</w:t></w:r></w:p></w:body></w:document>'
+        }
+        [IO.File]::WriteAllBytes((Join-Path $dir 'source.docx'), $docxBytes)
+    }
     $c = Get-Content (Join-Path $root 'tests\fixtures\managed-config.json') -Raw | ConvertFrom-Json -AsHashtable
     $s = Get-Content (Join-Path $root 'tests\fixtures\scenario.json') -Raw | ConvertFrom-Json -AsHashtable
     $s.Remove('outlook'); $s.Remove('teams')
@@ -24,6 +68,10 @@ function New-StorageEnvironment([string]$ListDisplayName = '') {
     $s.onedrive.drives[0].ownerRole = 'Presenter'
     $s.assets[0].destination.folder = 'Training\Nested'
     $a = Copy-StorageValue $s.assets[0]; $a.id = 'shared'; $a.destination.workload = 'sharepoint'; $a.destination.containerId = 'site'
+    if ($SharePointDocx) {
+        $a.Remove('workbookId'); $a.localPath = 'source.docx'; $a.sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($docxBytes)).ToLowerInvariant()
+        $a.mediaType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'; $a.destination.name = 'Shared.docx'
+    }
     $s.assets += $a; $s.sharepoint.sites[0].assetRefs = @('shared')
     $s.sharepoint.sites[0].lists[0].columns += @(
         @{ id = 'amount'; name = 'Amount'; type = 'number' }, @{ id = 'units'; name = 'Units'; type = 'integer' },
@@ -70,11 +118,15 @@ function New-StorageEnvironment([string]$ListDisplayName = '') {
     $createFile = {
         param($Drive, $Parent, $Name, [byte[]]$Bytes)
         $model.Counter++; $id = "file-$($model.Counter)"
+        $storedBytes = [byte[]]$Bytes
+        if ($model.Fault -ceq 'PropertyPromotion' -and $Drive -cne 'od' -and $Name -ilike '*.docx') {
+            $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes 'customXml/item1.xml' '<metadata>SharePoint promoted property</metadata>')
+        }
         $model.Items[$id] = @{
-            id = $id; name = $Name; eTag = "$id-v1"; cTag = "$id-content-v1"; size = $Bytes.Length
+            id = $id; name = $Name; eTag = "$id-v1"; cTag = "$id-content-v1"; size = $storedBytes.Length
             parentReference = @{ id = $Parent; driveId = $Drive }; webUrl = "https://example.sharepoint.com/files/$id"
-            file = @{ hashes = @{ sha256Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant() } }
-            Bytes = $Bytes
+            file = @{ hashes = @{ sha256Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($storedBytes)).ToLowerInvariant() } }
+            Bytes = $storedBytes
         }
         return @{ id = $id }
     }.GetNewClosure()
@@ -621,6 +673,25 @@ try {
         Assert-True $verified.Verified
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
     }
+    Test-Case 'Storage accepts SharePoint DOCX Property Promotion with unchanged document XML through Verify' {
+        $e = New-StorageEnvironment -SharePointDocx; $e.Model.Fault = 'PropertyPromotion'; $a = Get-StorageTestAdapter $e
+        $result = Start-StorageTestRun $e $a
+        Assert-True $result.Verified
+        $operation = @($a.Operations | Where-Object { $_.Workload -ceq 'sharepoint' -and $_.StorageScope.Kind -ceq 'Content' -and $_.StorageScope.Name -ceq 'Shared.docx' })[0]
+        $storage = Get-SeedStorageRecord $e.Session $a
+        $file = @($e.Model.Items.Values | Where-Object { $_.ContainsKey('Bytes') -and $_.name -ceq 'Shared.docx' })[0]
+        $sourceDocument = Get-StorageZipEntryBytes ([IO.File]::ReadAllBytes($storage.Assets.shared.Path)) 'word/document.xml'
+        $remoteDocument = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'word/document.xml'
+        $null = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'customXml/item1.xml'
+        Assert-Equal ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceDocument))) ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($remoteDocument)))
+        Assert-True ([long]$file.size -ne $operation.StorageScope.Size)
+        Assert-True ($file.file.hashes.sha256Hash -cne $operation.StorageScope.Sha256)
+        $snapshot = $storage.Evidence[$operation.OperationId]
+        Assert-Equal $snapshot.sha256 $operation.StorageScope.Sha256
+        Assert-Equal $snapshot.remoteSha256 $file.file.hashes.sha256Hash
+        Assert-Equal $snapshot.size $file.size
+        Assert-True (Test-SeedStorage -Session $e.Session -Adapter $a).Verified
+    }
     Test-Case 'Storage preflight blocks wrong Presenter drive ownership and foreign pagination without writes' {
         foreach ($fault in @('DriveOwner', 'Pagination', 'Profile')) {
             $e = New-StorageEnvironment; $e.Model.Fault = $fault; $a = Get-StorageTestAdapter $e
@@ -644,14 +715,32 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         }
     }
-    Test-Case 'Storage names the created library Project Documents so no seed marker is visible in actual display names' {
+    Test-Case 'Storage uses the scenario alias and natural nonempty profiles while preserving OneDrive namespacing' {
         $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
+        $group = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Group' })
+        $list = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'List' })
         $library = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Library' })
+        Assert-Equal $group.Count 1
+        Assert-Equal $group[0].StorageScope.Body.mailNickname $e.Scenario.sharepoint.sites[0].alias
+        Assert-Equal $group[0].StorageScope.Body.description $e.Scenario.sharepoint.sites[0].displayName
+        Assert-True (-not [string]::IsNullOrWhiteSpace($group[0].StorageScope.Body.description))
         Assert-Equal $library.Count 1
         Assert-Equal $library[0].StorageScope.Body.displayName 'Project Documents'
+        Assert-Equal $library[0].StorageScope.Body.description 'Project Documents'
+        Assert-Equal $list.Count 1
+        Assert-Equal $list[0].StorageScope.Body.description $e.Scenario.sharepoint.sites[0].lists[0].displayName
+        Assert-True (-not [string]::IsNullOrWhiteSpace($list[0].StorageScope.Body.description))
+        $oneDriveRoot = @($a.Operations | Where-Object { $_.Workload -ceq 'onedrive' -and $_.StorageScope.Kind -ceq 'Folder' -and -not $_.StorageScope.ParentOperationId })
+        Assert-Equal $oneDriveRoot.Count 1
+        Assert-True ($oneDriveRoot[0].StorageScope.Name -match '^seed-[0-9a-f]{32}$')
         $result = Start-StorageTestRun $e $a
         Assert-True $result.Verified
         Assert-Equal @($e.Model.Lists.Values | Where-Object { $_.displayName -match 'Seed|Demo' }).Count 0
+        Assert-Equal @($e.Model.Groups.Values | Where-Object { $_.description -match 'M365DataGenerator:' }).Count 0
+        Assert-Equal @($e.Model.Lists.Values | Where-Object { $_.description -match 'M365DataGenerator:' }).Count 0
+        $site = @($result.ResourceLinkIndex | Where-Object kind -ceq site)
+        Assert-Equal $site.Count 1
+        Assert-Equal $site[0].webUrl 'https://example.sharepoint.com/sites/actual'
         Assert-Equal @($result.ResourceLinkIndex | Where-Object kind -ceq documentLibrary | ForEach-Object { $_.displayName } | Sort-Object) @('Documents', 'Project Documents')
     }
     Test-Case 'Storage refuses a site List that would reuse the library name before any remote write' {

@@ -192,6 +192,17 @@ function New-OutlookEnvironment([switch]$WithAssets, [switch]$Branch) {
                 $model.Uploads.allocation = @{ Parent = $id; Name = [uri]::UnescapeDataString($Matches[1]) }
                 return @{ uploadUrl = 'https://example.sharepoint.com/upload?sig=private'; expirationDateTime = [DateTimeOffset]::UtcNow.AddHours(1).ToString('o'); nextExpectedRanges = @('0-') }
             }
+            if ($tail -match '^:/([^/]+):/content\?@microsoft\.graph\.conflictBehavior=fail$' -and $Method -ceq 'PUT') {
+                if ($RawBody -isnot [byte[]]) { throw 'Simple upload must send a real byte array.' }
+                $item = @{
+                    id = 'asset-item'; name = [uri]::UnescapeDataString($Matches[1]); size = $RawBody.Length
+                    eTag = 'file-v1'; cTag = 'content-v1'; parentReference = @{ id = $id; driveId = 'drive' }
+                    webUrl = 'https://example.sharepoint.com/files/actual&metrics.xlsx'
+                    file = @{ hashes = @{ sha256Hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($RawBody)).ToLowerInvariant() } }
+                }
+                $model.Items[$item.id] = $item
+                return Copy-OutlookValue $item
+            }
             if ($tail -eq '/permissions') { return @{ value = @(@{ roles = @('owner'); grantedToV2 = @{ user = @{ id = $model.Presenter } } }) } }
             return Copy-OutlookValue $model.Items[$id]
         }
@@ -293,7 +304,9 @@ try {
         Assert-Equal @($e.Model.Sent.Actor | Sort-Object -Unique).Count 3
         Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ne 'GET' }).Count 3
         Assert-True (@($e.Model.Ledger | Where-Object { $_.Method -ne 'GET' -and $_.Path -like "*/$($e.Model.Presenter)/*" }).Count -eq 0)
-        Assert-True ($e.Model.Sent[0].Message.subject -match '\[M365Seed:[0-9a-f]{32}\]')
+        Assert-Equal $e.Model.Sent[0].Message.subject $e.Scenario.outlook.threads[0].messages[0].subject
+        Assert-Equal $e.Model.Sent[0].Message.internetMessageHeaders[0].name 'x-m365seed-message'
+        Assert-True ($e.Model.Sent[0].Message.internetMessageHeaders[0].value -match '^[0-9a-f]{64}$')
         foreach ($sent in $e.Model.Sent) {
             Assert-True ($e.Config.presenterUpn -in @(@($sent.Message.toRecipients) + @($sent.Message.ccRecipients) | ForEach-Object { $_.emailAddress.address }))
         }
@@ -308,6 +321,22 @@ try {
         Assert-Equal $again.Messages $run.Output.Messages
         Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 3
+    }
+    Test-Case 'Outlook repeated reply subjects locate verify and link the correct same-thread messages' {
+        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
+        $run = Start-OutlookTestRun $e $a
+        Assert-True $run.Output.Verified
+        $expected = $e.Scenario.outlook.threads[0].messages[1].subject
+        Assert-Equal $e.Model.Sent[1].Message.subject $expected
+        Assert-Equal $e.Model.Sent[2].Message.subject $expected
+        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -CEQ $expected }).Count 2
+        Assert-Equal $e.Model.Sent[1].Parent $e.Model.Sent[0].InternetMessageId
+        Assert-Equal $e.Model.Sent[2].Parent $e.Model.Sent[1].InternetMessageId
+        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
+        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
+        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
+        Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
+        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
     }
     Test-Case 'Outlook real Storage provenance late resolves links under one global approval' {
         $e = New-OutlookEnvironment -WithAssets
@@ -396,13 +425,24 @@ try {
     Test-Case 'Outlook adapter context scope roots collision and forged completed state fail closed' {
         $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
         $other = Get-OutlookTestAdapter $e 'other-run'
-        Assert-True ($a.Requests[0].Body.message.subject -cne $other.Requests[0].Body.message.subject)
+        Assert-Equal $a.Requests[0].Body.message.subject $other.Requests[0].Body.message.subject
+        Assert-True ($a.Operations[0].OutlookScope.Marker -cne $other.Operations[0].OutlookScope.Marker)
         $forged = @{ status = 'Completed'; runId = 'training01'; context = $e.Context; results = @() }
         Assert-Throws { Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $forged } 'Seed.Outlook' | Out-Null
         $bad = [pscustomobject]@{ AdapterId = $a.AdapterId; Operations = $a.Operations; Requests = $a.Requests; ResourceChecks = $a.ResourceChecks; RequestCheck = $a.RequestCheck }
         Assert-Throws { Invoke-SeedEmails -Session $e.Session -Adapter $bad -Plan @($a.Operations) -AssetUrlMap @{} } 'Seed.Outlook.Adapter' | Out-Null
         $subject = $a.Requests[0].Body.message.subject
         $e.Model.Mail[$e.Model.Presenter].collision = @{ id = 'collision'; subject = $subject; internetMessageId = '<foreign@example.invalid>' }
+        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
+        Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0)
+        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
+    }
+    Test-Case 'Outlook rejects an unrelated Inbox message with the exact same business subject' {
+        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
+        $subject = $e.Scenario.outlook.threads[0].messages[1].subject
+        $e.Model.Mail[$e.Model.Presenter].unrelated = @{
+            id = 'unrelated'; subject = $subject; internetMessageId = '<unrelated@example.invalid>'
+        }
         $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
         Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0)
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0

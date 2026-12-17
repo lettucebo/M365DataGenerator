@@ -145,9 +145,8 @@ print(json.dumps(m))
                 $record.Identity.Roles[$_].ObjectId.ToLowerInvariant()
             }) + $owners | Sort-Object -Unique)
             if ($owners.Count + $members.Count -gt 20) { throw 'Seed.Storage.Group: Atomic Group creation supports at most twenty owner/member bindings; no membership repair is allowed.' }
-            $marker = Get-SeedFingerprint @{ run = $namespace; site = $site }
             $body = @{
-                displayName = $site.displayName; description = "M365DataGenerator:$marker"; mailNickname = "seed-$($marker.Substring(0,32))"
+                displayName = $site.displayName; description = $site.displayName; mailNickname = $site.alias
                 groupTypes = @('Unified'); mailEnabled = $true; securityEnabled = $false; visibility = 'Private'
                 'owners@odata.bind' = @($owners | ForEach-Object { "https://graph.microsoft.com/v1.0/users/$_" })
                 'members@odata.bind' = @($members | ForEach-Object { "https://graph.microsoft.com/v1.0/users/$_" })
@@ -155,14 +154,14 @@ print(json.dumps(m))
             $group = Add-SeedStorageOperation $storage "sharepoint/$($site.id)/group" sharepoint @{ Kind = 'Group'; Body = $body; OwnerIds = $owners; MemberIds = $members; LogicalId = $site.id }
             $library = Add-SeedStorageOperation $storage "sharepoint/$($site.id)/library" sharepoint @{
                 Kind = 'Library'; ParentOperationId = $group; GroupOperationId = $group; LogicalId = "$($site.id)/documents"
-                Body = @{ displayName = $libraryName; description = "M365DataGenerator:$marker:library"; list = @{ template = 'documentLibrary' }; columns = @() }
+                Body = @{ displayName = $libraryName; description = $libraryName; list = @{ template = 'documentLibrary' }; columns = @() }
             }
             $containers["sharepoint/$($site.id)"] = @{ OperationId = $library; GroupOperationId = $group; AssetRefs = @($site.assetRefs) }
             foreach ($list in $site.lists) {
                 $listOp = Add-SeedStorageOperation $storage "sharepoint/$($site.id)/lists/$($list.id)" sharepoint @{
                     Kind = 'List'; ParentOperationId = $group; GroupOperationId = $group; LogicalId = "$($site.id)/$($list.id)"
                     CanonicalList = $list
-                    Body = @{ displayName = $list.displayName; description = "M365DataGenerator:$marker:list:$($list.id)"; list = @{ template = 'genericList' }; columns = @(ConvertTo-StorageColumns $list.columns) }
+                    Body = @{ displayName = $list.displayName; description = $list.displayName; list = @{ template = 'genericList' }; columns = @(ConvertTo-StorageColumns $list.columns) }
                 }
                 foreach ($item in $list.items) {
                     $null = Add-SeedStorageOperation $storage "sharepoint/$($site.id)/lists/$($list.id)/items/$($item.id)" sharepoint @{

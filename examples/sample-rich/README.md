@@ -1,6 +1,6 @@
 # sample-rich：sample 人物版的「澄流」三道閘門
 
-保留 [rich-training](..\rich-training\README.md) 的完整品質：同樣的三條相關故事（quality-gate、integration-gate、funding-gate）、每條 5 封郵件與 4 位以上業務作者、每條 3 則跨日 Teams 主文與各 2 則實質回覆、三份 workbook recipe、三份文字決策資產與兩份 Lists，數據與敘事結構相同。**差異只有人物與呈現措辭**：改引用 `personas\m365-sample`（Existing 1.1）的 sample 人物（公司為 Contoso），並同步改文字中的姓名（郵件與 Teams 內文以英文名稱呼同事）；匯入的郵件主旨／內文、Teams 頻道名稱與訊息、SharePoint site／Lists、文字文件及 workbook 儲存格不再帶「虛構」「示範」等標記，`北辰示範廠` 改稱 `北辰廠`。原創虛構的聲明只保留在本 README 與不匯入的 `stories.facts`。Team 顯示名稱取自 `scenario.title`（此 title 已不含 sample／示範字樣），實際為 `澄流計畫：從製造品質到連線證據與預算閘門 [8碼 run 後綴]`；SharePoint 另建的文件庫固定叫 `Project Documents`；workbook 檔案屬性只剩 builder 的 creator 與固定時間，不再寫入 description。`examples\rich-training` 與 company-24 仍原樣保留。
+保留 [rich-training](..\rich-training\README.md) 的完整品質：同樣的三條相關故事（quality-gate、integration-gate、funding-gate）、每條 5 封郵件與 4 位以上業務作者、每條 3 則跨日 Teams 主文與各 2 則實質回覆、三份 workbook recipe、三份文字決策資產與兩份 Lists，數據與敘事結構相同。**差異只有人物與呈現措辭**：改引用 `personas\m365-sample`（Existing 1.1）的 sample 人物（公司為 Contoso），並同步改文字中的姓名（郵件與 Teams 內文以英文名稱呼同事）；匯入的郵件主旨／內文、Teams 頻道名稱與訊息、SharePoint site／Lists、文字文件及 workbook 儲存格不再帶「虛構」「示範」等標記，`北辰示範廠` 改稱 `北辰廠`。原創虛構的聲明只保留在本 README 與不匯入的 `stories.facts`。Team 顯示名稱取自 `scenario.title`（此 title 已不含 sample／示範字樣），實際為 `澄流計畫：從製造品質到連線證據與預算閘門`，沒有 run 後綴；SharePoint 另建的文件庫固定叫 `Project Documents`；workbook 不寫入固定 creator 或 description，只保留固定時間。`examples\rich-training` 與 company-24 仍原樣保留。
 
 ## 角色與人物
 

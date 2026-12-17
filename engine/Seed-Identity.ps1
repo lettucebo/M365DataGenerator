@@ -35,6 +35,61 @@ function Resolve-SeedIdentityContext {
     if ($record.Kind -ne 'App') { throw 'Seed.Identity.Session: Workload identities require an app-only session.' }
     $record.Identity = $null
     $record.ServiceGate = $null
+    if ($null -eq $Binding) {
+        $Config = ConvertTo-SeedMap $Config; $Personas = ConvertTo-SeedMap $Personas; $Scenario = ConvertTo-SeedMap $Scenario
+        Assert-SeedSchema $Personas personas
+        if ((Get-SeedPersonaAccountSource $Config) -cne 'Existing' -or $Personas.accountSource -cne 'Existing' -or
+            $record.TenantId -ine $Config.tenantId -or $record.ClientId -ine $Config.clientId -or $Scenario.scenario.personaPackId -cne $Personas.packId -or
+            (Test-Path -LiteralPath $Config.personas.bindingPath) -or (Test-Path -LiteralPath ($Config.personas.bindingPath + '.journal.json'))) { throw 'Seed.Binding.Context: Direct read-only Existing identity resolution requires the exact Existing pack, app, tenant and scenario.' }
+        $actorPersonas = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $mappedUpns = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $ids = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $directUsers = @{}; $resolved = @{}; $actors = @()
+        foreach ($role in @(@('outlook','teams','onedrive','sharepoint') | ForEach-Object { Get-SeedReferencedRoles $Scenario $_ } | Sort-Object -Unique)) {
+            if ($role -ieq 'Presenter') { continue }
+            if (-not $Scenario.roles.ContainsKey($role)) { throw 'Seed.Identity.Role: Unknown actor role.' }
+            $personaId = $Scenario.roles[$role].personaId; if (-not $actorPersonas.Add($personaId)) { throw 'Seed.Identity.Duplicate: Distinct roles must resolve to distinct personas.' }
+            $matches = @($Personas.people | Where-Object personaId -ceq $personaId)
+            if ($matches.Count -ne 1 -or -not $Config.personas.accountMappings.ContainsKey($personaId)) { throw 'Seed.Binding.Missing: Every referenced persona requires an explicit Existing account mapping; run InitializePersonas first.' }
+            $person = $matches[0]
+            if ($person.Contains('profile') -or $null -ne $person['managerRef']) { throw 'Seed.Binding.Missing: Persona pack requests profile or manager changes; run InitializePersonas first.' }
+            $upn = [string]$Config.personas.accountMappings[$personaId]
+            if ($upn -ieq $Config.presenterUpn -or -not $mappedUpns.Add($upn)) { throw 'Seed.Binding.Identity: Presenter or duplicate UPN mappings cannot be used for direct Existing resolution.' }
+            $actors += @{ Role = $role; PersonaId = $personaId; Upn = $upn }
+        }
+        foreach ($actor in $actors) {
+            $role = $actor.Role; $personaId = $actor.PersonaId; $upn = $actor.Upn
+            $path = "/users/$([uri]::EscapeDataString($upn))?`$select=id,userPrincipalName,displayName,jobTitle,department,companyName,officeLocation,usageLocation,accountEnabled,userType"
+            $actual = ConvertTo-SeedMap (Invoke-SeedGraph -Session $Session -Method GET -Path $path)
+            foreach ($field in @('id','userPrincipalName','accountEnabled','userType','displayName','jobTitle','department','companyName','officeLocation','usageLocation')) { if (-not $actual.Contains($field)) { throw 'Seed.Identity.Profile: A required field is missing.' } }; Assert-SeedGuid $actual.id
+            if ($actual.accountEnabled -isnot [bool] -or -not $actual.accountEnabled -or $actual.userType -cne 'Member' -or $actual.userPrincipalName -ine $upn) { throw 'Seed.Identity.Profile: Direct Existing resolution requires the exact enabled Member UPN.' }
+            if (-not $ids.Add($actual.id)) { throw 'Seed.Identity.Duplicate: Referenced personas must resolve to distinct object IDs.' }
+            $managerId = $null
+            try {
+                $manager = ConvertTo-SeedMap (Invoke-SeedGraph -Session $Session -Method GET -Path "/users/$($actual.id)/manager?`$select=id")
+                Assert-SeedFields $manager @('id') 'Seed.Identity.Manager'; $managerId = $manager.id
+            } catch { if ($_.Exception.Message -notlike 'Seed.Graph.404:*') { throw } }
+            $snapshot = @{ managerObjectId = $managerId }; foreach ($field in @('displayName','jobTitle','department','companyName','officeLocation','usageLocation')) { $snapshot[$field] = $actual[$field] }
+            $resolved[$role] = @{
+                PersonaId = $personaId; ObjectId = $actual.id; Upn = $actual.userPrincipalName; ProfileFingerprint = Get-SeedFingerprint $snapshot
+                AccountSource = 'Existing'; Provenance = 'DirectExistingReadOnly'
+            }
+            $directUsers[$personaId] = @{ objectId = $actual.id; upn = $actual.userPrincipalName.ToLowerInvariant() }
+        }
+        $presenter = ConvertTo-SeedMap (Invoke-SeedGraph -Session $Session -Method GET -Path "/users/$([uri]::EscapeDataString($Config.presenterUpn))?`$select=id,userPrincipalName,accountEnabled,userType")
+        Assert-SeedFields $presenter @('id','userPrincipalName','accountEnabled','userType') 'Seed.Identity.Presenter'; Assert-SeedGuid $presenter.id
+        if ($presenter.userPrincipalName -ine $Config.presenterUpn -or $presenter.accountEnabled -isnot [bool] -or -not $presenter.accountEnabled -or $presenter.userType -cne 'Member') { throw 'Seed.Identity.Presenter: Presenter must be a distinct existing enabled Member; it is never a direct Existing actor.' }
+        if ($ids.Contains($presenter.id)) { throw 'Seed.Identity.Duplicate: Presenter cannot also be a direct Existing actor.' }
+        $presenterIdentity = @{ ObjectId = $presenter.id; Upn = $presenter.userPrincipalName; Provenance = 'ExistingReadBack' }
+        $resolved.Presenter = $presenterIdentity
+        $identity = @{
+            TenantId = $Config.tenantId; ClientId = $Config.clientId; InstanceId = $Config.personas.instanceId
+            ScenarioId = $Scenario.scenario.id; PersonaPackFingerprint = $PersonaPackFingerprint
+            BindingFingerprint = Get-SeedFingerprint @{ mode = 'DirectExistingReadOnly'; tenantId = $Config.tenantId.ToLowerInvariant(); packId = $Personas.packId; instanceId = $Config.personas.instanceId; users = $directUsers }
+            Roles = $resolved; Presenter = $presenterIdentity; ServiceStatus = 'NotVerified'
+            ActorFingerprint = Get-SeedFingerprint $resolved
+        }
+        $record.Identity = $identity | ConvertTo-Json -Depth 100 -Compress | ConvertFrom-Json -AsHashtable
+        return $identity
+    }
     $Config = ConvertTo-SeedMap $Config; $Personas = ConvertTo-SeedMap $Personas; $Scenario = ConvertTo-SeedMap $Scenario
     $Binding = ConvertTo-SeedMap $Binding
     Assert-SeedSchema $Config config

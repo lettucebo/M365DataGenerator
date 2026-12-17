@@ -53,16 +53,18 @@ def test_deterministic_reuse_and_literal_strings(workspace):
     assert (first / "assets" / "metrics.xlsx").read_bytes() == b"tampered"
 
 
-def test_prepared_workbook_has_no_fixed_description_and_stays_byte_deterministic(workspace):
+def test_prepared_workbook_has_no_fixed_creator_or_description_and_stays_byte_deterministic(workspace):
     first, second = workspace / "first", workspace / "second"
     build(workspace, first)
     build(workspace, second)
     path = first / "assets" / "metrics.xlsx"
     assert path.read_bytes() == (second / "assets" / "metrics.xlsx").read_bytes()
-    assert load_workbook(path).properties.description is None
+    properties = load_workbook(path).properties
+    assert properties.creator is None
+    assert properties.description is None
     with ZipFile(path) as archive:
         core = archive.read("docProps/core.xml").decode("utf-8")
-    assert "description" not in core and "Fictional" not in core
+    assert "description" not in core and "M365DataGenerator" not in core and "Fictional" not in core
 
 
 def test_incomplete_or_extra_existing_output_never_overwritten(workspace):

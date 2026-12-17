@@ -118,10 +118,8 @@ function Get-SeedTeamsAdapter {
     if ($dates.Count -eq 0) { throw 'Seed.Teams.Time: At least one historical message required.' }
     $first = @($dates | ForEach-Object { [DateTimeOffset]::Parse($_, [cultureinfo]::InvariantCulture) } | Sort-Object)[0]
     $created = $first.ToUniversalTime().AddDays(-1).ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-    $ns = Get-SeedFingerprint @{ context = $ctx; runId = $RunId }
-    # Ownership rests on the full namespace in the description and the journal; the short suffix only keeps same-title runs apart.
-    $t.Name = $title + ' [' + $ns.Substring(0, 8) + ']'
-    $t.Description = "M365Seed:$ns"
+    $t.Name = $title
+    $t.Description = $title
     $teamBody = @{ 'template@odata.bind' = "https://graph.microsoft.com/v1.0/teamsTemplates('standard')"
         displayName = $t.Name; description = $t.Description; visibility = 'private'; createdDateTime = $created; '@microsoft.graph.teamCreationMode' = 'migration' }
     $t.TeamOperationId = Add-SeedTeamsOperation $t team @{ Kind = 'Team'; ParentOperationId = ''; Dependencies = @(); Body = $teamBody
@@ -133,7 +131,7 @@ function Get-SeedTeamsAdapter {
         if ($c.displayName -ieq 'General') { $key = 'primary'; $t.Channels.primary.LogicalId = $c.id }
         elseif ($key -ieq 'primary') { throw 'Seed.Teams.Channel: Reserved primary channel key.' }
         else {
-            $body = @{ displayName = $c.displayName; description = "M365Seed:$ns/$($c.id)"; membershipType = 'standard'
+            $body = @{ displayName = $c.displayName; description = $c.displayName; membershipType = 'standard'
                 createdDateTime = $created; '@microsoft.graph.channelCreationMode' = 'migration' }
             $channelOp = Add-SeedTeamsOperation $t "channel/$key" @{ Kind = 'Channel'; ChannelKey = $key; ParentOperationId = $t.TeamOperationId; Dependencies = @($t.TeamOperationId); Body = $body; InitialRequest = $null }
             $t.Channels[$key] = @{ LogicalId = $c.id; Name = $c.displayName; ParentOperationId = $channelOp; Primary = $false; Messages = @() }

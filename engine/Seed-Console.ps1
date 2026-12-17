@@ -403,7 +403,11 @@ function Invoke-SeedConsole {
                     if (-not (Test-SeedAppPermission -Granted $permissions -Required $permission -Migration:($sourceScenario.Contains('teams')))) { throw 'Seed.Auth.Token: A selected workload application role is missing; no scope escalation or delegated fallback.' }
                 }
                 Write-SeedConsoleStage $ConsoleHost 'Read-only binding and selected services before content build'
-                $binding = Read-SeedConsoleJson $config.personas.bindingPath
+                $binding = if (Test-Path -LiteralPath $config.personas.bindingPath) {
+                    Read-SeedConsoleJson $config.personas.bindingPath
+                } elseif ((Get-SeedPersonaAccountSource $config) -ceq 'Existing' -and -not (Test-Path -LiteralPath ($config.personas.bindingPath + '.journal.json'))) {
+                    $null
+                }
                 $personaFingerprint = Get-SeedConsolePersonaFingerprint $PersonaPackPath
                 $identity = Resolve-SeedIdentityContext -Session $session -Config $config -Personas $personas -Scenario $sourceScenario -Binding $binding -PersonaPackFingerprint $personaFingerprint
                 Test-SeedServices -Session $session -Scenario $sourceScenario -IdentityContext $identity | Out-Null

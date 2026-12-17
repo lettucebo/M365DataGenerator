@@ -81,6 +81,43 @@ function New-ConsoleLifecycle([string]$Workload = 'Outlook', [switch]$WithAssets
     $e.Model.StatePath = Join-Path $dir 'state\runs\training01\run-state.json'
     @{ Model=$e.Model; Config=$c; ConfigPath=(Join-Path $dir 'config.json'); PackPath=(Join-Path $dir 'scenario.json'); Directory=$dir; Auth=$auth; Trace=$trace }
 }
+function New-ConsoleDirectExistingLifecycle {
+    $e = New-ConsoleLifecycle
+    $pack = Read-SeedConsoleJson (Join-Path $e.Directory 'personas.json')
+    $people = @()
+    foreach ($person in @($pack.people)) {
+        $people += @{ personaId = $person.personaId; identityHint = @{ displayName = $person.displayName; alias = $person.alias } }
+    }
+    $pack.version = '1.1'; $pack.accountSource = 'Existing'; $pack.people = $people; $pack.Remove('avatarAssets')
+    $pack | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath (Join-Path $e.Directory 'personas.json') -Encoding utf8
+    $mappings = @{}
+    foreach ($personaId in @($pack.people | ForEach-Object personaId)) {
+        $mappings[$personaId] = $e.Model.Upns[$e.Model.Ids[$personaId]]
+    }
+    $e.Config.schemaVersion = '1.1'
+    $e.Config.personas = @{
+        accountSource = 'Existing'; packPath = 'personas.json'; instanceId = 'training01'
+        bindingPath = 'fresh-private\training01.binding.json'; accountMappings = $mappings
+    }
+    $e.Config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.ConfigPath -Encoding utf8
+    $oldBinding = Join-Path $e.Directory 'binding.json'
+    if (Test-Path -LiteralPath $oldBinding) { Remove-Item -LiteralPath $oldBinding -Force }
+    foreach ($name in @('alice','bob','charlie')) {
+        $e.Model.Profiles[$e.Model.Ids[$name]].companyName = $null
+        $e.Model.Profiles[$e.Model.Ids[$name]].officeLocation = $null
+    }
+    $original = $e.Auth.Transport; $model = $e.Model
+    $e.Auth.Transport = {
+        param($Method, $Path, $Body, $RawBody)
+        if ($Method -ceq 'GET' -and $Path -match '^/users/([^/?]+)(.*)$') {
+            $key = [uri]::UnescapeDataString($Matches[1]); $tail = $Matches[2]
+            $ids = @($model.Upns.Keys | Where-Object { $model.Upns[$_] -ieq $key })
+            if ($ids.Count -eq 1) { $Path = "/users/$($ids[0])$tail" }
+        }
+        & $original $Method $Path $Body $RawBody
+    }.GetNewClosure()
+    return $e
+}
 try {
     Test-Case 'app-only actual HTTP connector resource callbacks produce Create without callback wrapping' {
         $e = New-ConsoleLifecycle Outlook
@@ -343,6 +380,24 @@ try {
             Assert-True (-not (Test-Path -LiteralPath $e.Model.StatePath))
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         }
+    }
+    Test-Case 'Console Direct Existing Preflight RunAll and Verify without initialization binding' {
+        $e = New-ConsoleDirectExistingLifecycle
+        $preflight = Invoke-SeedConsole -Mode Preflight -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth
+        Assert-ConsoleExit $preflight 0
+        Assert-Equal $preflight.Summary.Identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $e.Directory 'fresh-private')))
+        Assert-True (-not (Test-Path -LiteralPath $e.Model.StatePath))
+        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
+        $run = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/$($e.Config.runId)"
+        Assert-ConsoleExit $run 0
+        Assert-Equal $run.Summary.Status 'Completed'
+        Assert-True (-not (Test-Path -LiteralPath $e.Config.personas.bindingPath))
+        Assert-True (-not (Test-Path -LiteralPath ($e.Config.personas.bindingPath + '.journal.json')))
+        $e.Model.Ledger.Clear()
+        $verify = Invoke-SeedConsole -Mode Verify -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth
+        Assert-ConsoleExit $verify 0
+        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
     }
     Test-Case 'Console unavailable mailbox stops before prepared build while preflight stays readonly without journal' {
         $e = New-ConsoleLifecycle

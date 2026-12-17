@@ -125,6 +125,15 @@ Existing 則先處理帳號對應：你指定的 UPN 存在就沿用；不存在
 Existing 的完成 binding 是 `ConfiguredExisting/NotVerified`，不當作工具建立的 `Provisioned`。
 `Provisioned/NotVerified`／`ConfiguredExisting/NotVerified` 都不代表 mailbox／drive 已就緒。RunAll 使用獨立 app-only
 認證、完整服務 gate／全域 preflight／`tenantId/runId` 確認，永不暗中初始化。
+
+若 Scenario 引用的每位 Existing persona 在 public pack 都**省略 `profile`，且沒有非 null
+`managerRef`**，可完全省略 `InitializePersonas`：私有 config 只保留精確
+`accountMappings`，`bindingPath` 與其 `.journal.json` 必須都不存在，工具以 GET 按 UPN 直接讀回啟用的
+Member、實際 profile／manager，並標記 `AccountSource:"Existing"`、
+`Provenance:"DirectExistingReadOnly"`。這是零人物修改模式，不會建立或同步 binding。
+若 pack 會修改任何被引用 persona 的 profile／manager，仍必須先執行 `InitializePersonas`。
+直讀模式不採用既有 binding／journal 殘留，也不允許映射到 Presenter、
+重複 UPN 或重複 object ID。
 缺 secret、錯 mode／paths、無互動 stdin、確認不符、碰撞、未知 POST 都停止，
 不自動 consent、重寄、補權限、刪人或移除 license 清場。
 只完整相符的 Completed run 才唯讀 Skip／Verify；不要改 runId 來繞過 partial／unknown。
@@ -217,6 +226,7 @@ Existing 的 personas／config／binding 為 `"1.1"`（同一份 schema 以 vers
   Existing（1.1）為 `packId/version/accountSource:"Existing"/company/businessUnits/people`，
   每人只有 `personaId`、可選 `identityHint`（姓名／alias 提示，非帳號證明；只在你指定的 UPN 不存在時用於有界精確查找，仍須你確認）、
   可選 `profile` 的四個文字欄位與 `managerRef`；沒有肖像、授權或帳號資料。
+  `profile` 也可整體為 `null`，代表零 profile 修改。
 * **scenario**：`schemaVersion/scenario/roles/stories/assets` 與至少一個
   `outlook/teams/onedrive/sharepoint`。`Presenter` 為保留角色，不得出現在 `roles`，
   不得作為歷史訊息作者；執行時由私有 `presenterUpn` 解析。
@@ -292,8 +302,8 @@ COMPLETE 記錄 `schemaVersion/fingerprint/manifestSha256`。
 這是完整性檢查，不是數位簽章，也不授權任何 tenant 寫入。
 
 `builderFingerprint` 涵蓋 `generator\build_scenario.py` 與 `validate_pack.py` 的實際 bytes，所以 builder 的任何修改
-（例如移除 workbook 固定的 description 屬性）都會讓舊 builder 建立的 prepared 目錄不再相符；
-Team 與文件庫可見名稱改版另會改變計畫 fingerprint，舊 journal／run proof 不能當作新計畫的完成證據。
+（例如移除 workbook 固定的 creator／description 屬性）都會讓舊 builder 建立的 prepared 目錄不再相符；
+Team、郵件與 SharePoint 可見資料改版另會改變計畫 fingerprint，舊 journal／run proof 不能當作新計畫的完成證據。
 Preflight／RunAll／Verify 會在任何內容寫入前阻擋（`Seed.Input.Prepared`），舊 prepared 與 journal 不遷移、不覆寫、不修復、不刪除，
 工具也不會自動更換 `runId`；要用新版重新匯入，由你明確選擇新的 `runId`（新的 `runs\<runId>\prepared` 與 journal）。
 要驗證舊 run，必須使用建立它的舊版程式碼與原 prepared／journal。
@@ -331,15 +341,18 @@ journal 與新的遠端證據才 Skip；Unknown／Partial／失聯／碰撞不�
 `Set-SeedStorageRunState -Session -Adapter -RunState`，最後重新建立全域計畫。
 `Test-SeedStorage -Session -Adapter` 是 GET-only Verify，不會取得寫入能力。
 
-僅使用 Presenter 自己的 OneDrive 與 run-namespaced 新資料夾。SharePoint 只建立新的
-Private Unified Group，原子設定實際 Presenter／selected actors 的 owners／members，
-另外建立名為 `Project Documents` 的文件庫與 typed Lists；site 的 List 若與此名稱相同
+僅使用 Presenter 自己的 OneDrive 與 run-namespaced 新資料夾，該 OneDrive 根目錄仍保留內部
+`seed-<namespace>` 名稱。SharePoint 只建立新的 Private Unified Group，`mailNickname` 採用 scenario
+`site.alias`，description 使用自然的 `site.displayName`；原子設定實際 Presenter／selected actors
+的 owners／members。另建立 description 同名的 `Project Documents` 文件庫與 description 同名的
+typed Lists；site 的 List 若與文件庫名稱相同
 （忽略大小寫與前後空白），建立 adapter 時即以 `Seed.Storage.Collision` 停止，早於任何遠端寫入。
 檔案預設使用 Graph small-file PUT，URL 必須帶精確的
 `@microsoft.graph.conflictBehavior=fail`；缺少此參數、replace／rename 或其他 query 均不能
 取得檔案寫入能力。既有檔案衝突即停止，不覆寫。上限仍為 32 MiB；安全路徑額外拒絕 `%`／`#`。
 低階 adapter 可明確指定 `-UseUploadSessions` 使用原 session 路徑，CLI 不會在失敗後自動切換，
-也不重送 Unknown；preauthenticated URL 不寫入 journal／輸出。不提供 owned-group adoption。
+也不重送 Unknown；preauthenticated URL 不寫入 journal／輸出。不提供 owned-group adoption。既有 Group／site alias 碰撞會在建立前阻擋；驗收仍使用新 Group
+`/sites/root` 回傳的真實 `webUrl`，不由名稱或 alias 拼出網址。
 
 回傳的 `AssetUrlMap` 是 asset ID → `{webUrl,targetWorkload,resourceId,sourceSha256,presenterVerified}`；
 `ResourceLinkIndex` 包含每個 site、明確建立的文件庫／List，以及 Group site 自動建立的預設文件庫。
@@ -398,7 +411,9 @@ pwsh -NoProfile -File .\tests\powershell\Test-Unit.ps1 -Area All
 核對 canonical prepared package、T2 實際身分／Inbox，回傳 authentic session-bound
 `Operations`、`ResourceChecks`、初始 exact `Requests`、晚綁定 `RequestCheck`。
 所有 mail writes（包括每封 reply）、原始 HTML／素材 SHA256、實際作者／完整收件者、
-parent 關係與 context/run-unique subject 都在全域計畫及 journal 預先綁定。
+parent 關係與來源中精確 subject 都在全域計畫及 journal 預先綁定。
+subject 不加可見 seed marker；首信仍保留 `x-m365seed-message` header 作 run 證據。
+任何 Inbox 已有無關但完全同名 subject 的郵件都是 collision，不會 adoption。
 不以 Presenter 代寄、不偽造歷史寄送時間。
 
 有素材時先建立同 run 的 Storage adapter，再建立 Outlook adapter，合併完整 operations／
@@ -460,8 +475,8 @@ pwsh -NoProfile -File .\tests\powershell\Test-Unit.ps1 -Area Outlook
 在 global preflight／approval 前合併所有 adapters 的 operations、checks、initial
 requests；任一 Block 即整次停止。唯一 initial Teams request 是 exact `POST /teams`：
 standard template、初始 migration mode、private visibility、歷史建立時間、
-可見名稱 `<scenario.title> [<namespace 前 8 碼>]`，以及 description 內完整的
-`M365Seed:<namespace>` 擁有權標記。任何既有同名 group（包括自己擁有的）
+可見名稱與 description 都是精確的 `<scenario.title>`；custom channel 的名稱與 description
+則都採 scenario 的 `displayName`。任何既有同名 group（包括自己擁有的）
 都是碰撞。不接受 arbitrary Team/channel、adoption、既有資源 migration、
 beta fallback、repair、一般 write retry、consent 或 directory-write capability。
 
@@ -476,7 +491,8 @@ beta fallback、repair、一般 write retry、consent 或 directory-write capabi
 `scenario.title` 直接成為 Team 顯示名稱，沒有固定的「Demo Team」前綴。schema 的 text 上限是 65536 字，
 不足以代表 Team 名稱，所以 adapter 在任何寫入前另外要求 title 為 1–200 字、與 `Trim()` 後相同
 （前後無空白）、不含控制／格式／行分隔字元，否則以 `Seed.Input.TeamName` 停止（不改寫、不截斷）。
-名稱後綴只讓相同 title 的不同 run 彼此區分；擁有權仍由完整 namespace、journal 與 read-back 決定，不由名稱決定。
+Team 名稱不另加 run 後綴；不同 run 使用相同 title 會被既有同名 Group 擋下。
+擁有權仍由唯一同名 Group、journal、實際 ID／`createdDateTime` 與 read-back 決定，不由可見名稱推斷。
 同名查找把單引號加倍後再 percent-encode，CJK 或含 `'` 的標題不需額外處理。
 
 每個 custom standard channel、root／reply、每個 channel（含 intrinsic primary／General）

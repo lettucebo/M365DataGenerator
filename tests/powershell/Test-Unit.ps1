@@ -207,6 +207,18 @@ if ($Area -in @('Identity', 'All')) {
             Assert-Throws { Invoke-SeedGraph -Session $session -Method GET -Path '/users' } 'Seed.Graph.503' | Out-Null
             Assert-Equal $stub.Ledger.Count 3
         }
+        Test-Case 'transient network interruptions retry GET but never POST' {
+            $readStub = New-GraphStub @{ 'GET /network' = @([Net.Http.HttpRequestException]::new('Temporary interruption.'), @{ ok = $true }) }
+            $readSession = New-TestSession $readStub
+            Assert-True (Invoke-SeedGraph -Session $readSession -Method GET -Path '/network').ok
+            Assert-Equal $readStub.Ledger.Count 2
+
+            $writeStub = New-GraphStub @{ 'POST /network' = @([Net.Http.HttpRequestException]::new('Temporary interruption.'), @{ ok = $true }) }
+            $writeSession = New-TestSession $writeStub @{ roles = @('User.ReadWrite.All', 'Domain.Read.All', 'LicenseAssignment.Read.All') } InitializePersonas
+            (Get-SeedSessionRecord $writeSession).PersonaWriteGuard = { @{ PersonaUnknown = {} } }
+            Assert-Throws { Invoke-SeedGraph -Session $writeSession -Method POST -Path '/network' -Body @{} -AdminCapability ([object]::new()) } 'Seed.Graph.0' | Out-Null
+            Assert-Equal $writeStub.Ledger.Count 1
+        }
         Test-Case 'native REST JSON object GET responses reach callers as dictionaries while dictionaries byte[] null and scalars are preserved' {
             # Invoke-RestMethod and the Graph SDK return JSON objects as PSCustomObject, never as dictionaries.
             $native = '{"id":"remote","nested":{"flag":true,"items":[{"n":1}]},"empty":{},"when":"2026-10-29T02:00:00Z"}' | ConvertFrom-Json
@@ -1221,6 +1233,72 @@ namespace SeedTestSdk {
             }
             foreach ($key in $Overrides.Keys) { $routes[$key] = $Overrides[$key] }
             New-GraphStub $routes
+        }
+        function New-TestDirectExistingFixture([string]$Folder) {
+            $null = New-Item -ItemType Directory -Path $Folder -Force
+            $c = New-TestExistingConfig $Folder
+            $c.personas.bindingPath = Join-Path $Folder 'fresh-private\fixture.binding.json'
+            $p = Get-Content -LiteralPath (Join-Path $root 'tests\fixtures\existing-personas.json') -Raw | ConvertFrom-Json -AsHashtable
+            foreach ($person in $p.people) {
+                $person.Remove('profile'); $person.Remove('managerRef')
+            }
+            $states = @{
+                alice = @{ ObjectId = $aliceId; Upn = 'existing-alice@example.invalid'; ManagerObjectId = $null
+                    Profile = @{ displayName = 'Alice Existing'; jobTitle = $null; department = 'Operations'; companyName = $null; officeLocation = $null; usageLocation = $null } }
+                bob = @{ ObjectId = $bobId; Upn = 'existing-bob@example.invalid'; ManagerObjectId = $aliceId
+                    Profile = @{ displayName = 'Bob Existing'; jobTitle = 'Analyst'; department = $null; companyName = 'Fictional Test'; officeLocation = $null; usageLocation = 'TW' } }
+            }
+            $select = 'id,userPrincipalName,displayName,jobTitle,department,companyName,officeLocation,usageLocation,accountEnabled,userType'
+            $routes = @{ 'GET /users/presenter%40example.invalid?$select=id,userPrincipalName,accountEnabled,userType' = @(@{ id = $presenterId; userPrincipalName = $config.presenterUpn; accountEnabled = $true; userType = 'Member' }) }
+            foreach ($name in @('alice', 'bob')) {
+                $state = $states[$name]
+                $profile = Copy-TestValue $state.Profile
+                $profile.id = $state.ObjectId; $profile.userPrincipalName = $state.Upn; $profile.accountEnabled = $true; $profile.userType = 'Member'
+                $routes["GET /users/$([uri]::EscapeDataString($state.Upn))?`$select=$select"] = @($profile)
+                $routes["GET /users/$($state.ObjectId)/manager?`$select=id"] = @($(if ($state.ManagerObjectId) { @{ id = $state.ManagerObjectId } } else { New-GraphStubError 404 }))
+            }
+            return @{ Config = $c; Pack = $p; States = $states; Routes = $routes; Stub = (New-GraphStub $routes) }
+        }
+        Test-Case 'Existing direct identity reads exact mapped UPNs without a private parent or initialization binding and fingerprints null profile fields' {
+            $fixture = New-TestDirectExistingFixture (Join-Path $scratch 'existing-direct-positive')
+            $fixture.Pack.people[0].managerRef = $null
+            $session = New-TestSession $fixture.Stub
+            $identity = Resolve-SeedIdentityContext -Session $session -Config $fixture.Config -Personas $fixture.Pack -Scenario $scenario -Binding $null -PersonaPackFingerprint $hash
+            Assert-Equal $identity.Roles.Lead.ObjectId $aliceId
+            Assert-Equal $identity.Roles.Lead.AccountSource 'Existing'
+            Assert-Equal $identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
+            $bobProfile = Copy-TestValue $fixture.States.bob.Profile; $bobProfile.managerObjectId = $fixture.States.bob.ManagerObjectId
+            Assert-Equal $identity.Roles.Analyst.ProfileFingerprint (Get-SeedFingerprint $bobProfile)
+            $directUsers = @{
+                alice = @{ objectId = $aliceId; upn = 'existing-alice@example.invalid' }
+                bob = @{ objectId = $bobId; upn = 'existing-bob@example.invalid' }
+            }
+            Assert-Equal $identity.BindingFingerprint (Get-SeedFingerprint @{
+                mode = 'DirectExistingReadOnly'; tenantId = $tenant.ToLowerInvariant(); packId = $fixture.Pack.packId
+                instanceId = $fixture.Config.personas.instanceId; users = $directUsers
+            })
+            Assert-Equal $identity.InstanceId $fixture.Config.personas.instanceId
+            Assert-Equal $fixture.Stub.Ledger.Count 5
+            Assert-Equal @($fixture.Stub.Ledger | Where-Object Method -ne GET).Count 0
+            Assert-True (-not (Test-Path -LiteralPath (Split-Path $fixture.Config.personas.bindingPath -Parent)))
+            Assert-True (-not (Test-Path -LiteralPath $fixture.Config.personas.bindingPath))
+            Assert-True (-not (Test-Path -LiteralPath ($fixture.Config.personas.bindingPath + '.journal.json')))
+        }
+        Test-Case 'Existing direct identity rejects profile or manager requests and residual journal before any Graph read' {
+            foreach ($field in @('profile','managerRef')) {
+                $fixture = New-TestDirectExistingFixture (Join-Path $scratch ('existing-direct-' + $field))
+                if ($field -eq 'profile') { $fixture.Pack.people[0].profile = @{ jobTitle = 'Lead' } }
+                else { $fixture.Pack.people[0].managerRef = 'bob' }
+                $session = New-TestSession $fixture.Stub
+                Assert-Throws { Resolve-SeedIdentityContext -Session $session -Config $fixture.Config -Personas $fixture.Pack -Scenario $scenario -Binding $null -PersonaPackFingerprint $hash } '^Seed.Binding.Missing:' | Out-Null
+                Assert-Equal $fixture.Stub.Ledger.Count 0
+            }
+            $fixture = New-TestDirectExistingFixture (Join-Path $scratch 'existing-direct-journal')
+            $null = New-Item -ItemType Directory -Path (Split-Path $fixture.Config.personas.bindingPath -Parent) -Force
+            [IO.File]::WriteAllText($fixture.Config.personas.bindingPath + '.journal.json', '{}')
+            $session = New-TestSession $fixture.Stub
+            Assert-Throws { Resolve-SeedIdentityContext -Session $session -Config $fixture.Config -Personas $fixture.Pack -Scenario $scenario -Binding $null -PersonaPackFingerprint $hash } '^Seed.Binding.Context:' | Out-Null
+            Assert-Equal $fixture.Stub.Ledger.Count 0
         }
         Test-Case 'Existing admin session requires exactly read write and role-read scopes while granted extras stay ignored' {
             $existingScopes = @(Get-SeedAdminScopes -Mode InitializePersonas -AccountSource Existing)

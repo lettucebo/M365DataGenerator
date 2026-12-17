@@ -236,7 +236,13 @@ function Invoke-SeedGraph {
         } catch {
             $requestError = $_
             $failure = Get-SeedGraphFailure $requestError.Exception
-            if ($Method -eq 'GET' -and $failure.Status -in @(429, 500, 502, 503, 504) -and $attempt -lt 3 -and $failure.Retry -le 30) {
+            if ($Method -eq 'GET' -and $attempt -lt 3 -and
+                (($failure.Status -in @(429, 500, 502, 503, 504) -and $failure.Retry -le 30) -or
+                 ($failure.Status -eq 0 -and
+                  (($requestError.Exception -is [System.Net.Http.HttpRequestException]) -or
+                   ($requestError.Exception -is [System.Threading.Tasks.TaskCanceledException]) -or
+                   ($requestError.Exception.InnerException -is [System.Net.Http.HttpRequestException]) -or
+                   ($requestError.Exception.InnerException -is [System.Threading.Tasks.TaskCanceledException]))))) {
                 $seconds = [Math]::Max($failure.Retry, [Math]::Pow(2, $attempt - 1))
                 & $record.Delay $seconds | Out-Null
                 continue

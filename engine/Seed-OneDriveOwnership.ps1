@@ -83,16 +83,65 @@ function Get-SeedStorageFileSnapshot {
         if ($item.Contains('file')) { throw 'Seed.Storage.Folder: Expected a directory, not a file.' }
     } else {
         Assert-SeedFields $item @('file', 'eTag', 'cTag', 'size') 'Seed.Storage.Content'
-        if ([long]$item.size -ne $scope.Size) { throw 'Seed.Storage.Content: Size changed.' }
         $actualHash = $null
         if ($item.file.Contains('hashes') -and $item.file.hashes.Contains('sha256Hash')) { $actualHash = ([string]$item.file.hashes.sha256Hash).ToLowerInvariant() }
-        if (-not $actualHash) {
+        $sharePointOoxml = (($scope.Contains('Workload') -and $scope.Workload -ceq 'sharepoint') -or
+            $Operation.Workload -ceq 'sharepoint' -or $scope.GroupOperationId) -and
+            $scope.Name -imatch '\.(docx|xlsx|pptx)$'
+        $propertyPromoted = [long]$item.size -gt 0 -and $sharePointOoxml -and
+            ([long]$item.size -ne $scope.Size -or ($actualHash -and $actualHash -cne $scope.Sha256))
+        if ($propertyPromoted) {
             $bytes = Invoke-SeedGraph -Session $Session -Method GET -Path "/drives/$($directory.DriveId)/items/$ObjectId/content"
-            if ($bytes -isnot [byte[]] -or $bytes.Length -ne $scope.Size) { throw 'Seed.Storage.Content: Authoritative bytes or SHA256 unavailable.' }
-            $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            if ($bytes -isnot [byte[]] -or $bytes.Length -eq 0 -or $bytes.Length -ne [long]$item.size -or
+                $bytes.Length -lt 4 -or $bytes[0] -ne 0x50 -or $bytes[1] -ne 0x4b -or
+                $bytes[2] -ne 0x03 -or $bytes[3] -ne 0x04) { throw 'Seed.Storage.Content: SharePoint Office package bytes are unavailable or invalid.' }
+            $remoteStream = [IO.MemoryStream]::new([byte[]]$bytes, $false); $remoteZip = $null
+            $sourceStream = $null; $sourceZip = $null
+            try {
+                $remoteZip = [IO.Compression.ZipArchive]::new($remoteStream, [IO.Compression.ZipArchiveMode]::Read, $false)
+                $sourceStream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($Storage.Assets[$scope.AssetId].Path), $false)
+                $sourceZip = [IO.Compression.ZipArchive]::new($sourceStream, [IO.Compression.ZipArchiveMode]::Read, $false)
+                $extension = [IO.Path]::GetExtension($scope.Name).ToLowerInvariant()
+                $parts = @(switch ($extension) {
+                    '.docx' { 'word/document.xml' }
+                    '.xlsx' { 'xl/workbook.xml' }
+                    '.pptx' { 'ppt/presentation.xml' }
+                })
+                if ($extension -ceq '.xlsx') {
+                    $parts += @($sourceZip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/*.xml' } | ForEach-Object FullName)
+                }
+                foreach ($part in $parts) {
+                    $remoteEntry = $remoteZip.GetEntry($part); $sourceEntry = $sourceZip.GetEntry($part)
+                    if ($null -eq $remoteEntry -or $null -eq $sourceEntry) { throw 'Missing OOXML part.' }
+                    $remotePart = $remoteEntry.Open(); $sourcePart = $sourceEntry.Open()
+                    try {
+                        $remotePartHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($remotePart))
+                        $sourcePartHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourcePart))
+                    } finally { $remotePart.Dispose(); $sourcePart.Dispose() }
+                    if ($remotePartHash -cne $sourcePartHash) { throw 'Changed OOXML content part.' }
+                }
+                $remoteHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+                if ($actualHash -and $actualHash -cne $remoteHash) { throw 'SharePoint hash differs from downloaded bytes.' }
+                $actualHash = $remoteHash
+            } catch { throw 'Seed.Storage.Content: SharePoint Property Promotion changed protected OOXML content.' }
+            finally {
+                if ($remoteZip) { $remoteZip.Dispose() }
+                $remoteStream.Dispose()
+                if ($sourceZip) { $sourceZip.Dispose() }
+                if ($sourceStream) { $sourceStream.Dispose() }
+            }
+        } else {
+            if ([long]$item.size -ne $scope.Size) { throw 'Seed.Storage.Content: Size changed.' }
+            if (-not $actualHash) {
+                $bytes = Invoke-SeedGraph -Session $Session -Method GET -Path "/drives/$($directory.DriveId)/items/$ObjectId/content"
+                if ($bytes -isnot [byte[]] -or $bytes.Length -ne $scope.Size) { throw 'Seed.Storage.Content: Authoritative bytes or SHA256 unavailable.' }
+                $actualHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+            }
+            if ($actualHash -cne $scope.Sha256) { throw 'Seed.Storage.Content: Authoritative source hash changed.' }
         }
-        if ($actualHash -cne $scope.Sha256) { throw 'Seed.Storage.Content: Authoritative source hash changed.' }
-        $snapshot.sha256 = $actualHash; $snapshot.eTag = $item.eTag; $snapshot.cTag = $item.cTag; $snapshot.size = $item.size
+        $snapshot.sha256 = $scope.Sha256
+        if ($propertyPromoted) { $snapshot.remoteSha256 = $actualHash }
+        $snapshot.eTag = $item.eTag; $snapshot.cTag = $item.cTag; $snapshot.size = $item.size
     }
     return $snapshot
 }

@@ -132,7 +132,6 @@ function Get-SeedOutlookAdapter {
         $actorIds[$actor.ObjectId] = $true
     }
     foreach ($thread in $Scenario.outlook.threads) {
-        $namespace = (Get-SeedFingerprint @{ context = $Context; runId = $RunId; threadId = $thread.id }).Substring(0, 32)
         foreach ($message in $thread.messages) {
             $key = "outlook/$($thread.id)/$($message.id)"
             $id = 'm' + (Get-SeedFingerprint $key).Substring(0, 30)
@@ -150,7 +149,7 @@ function Get-SeedOutlookAdapter {
                 ParentOperationId = $parent; SenderId = $sender.ObjectId; SenderUpn = $sender.Upn.ToLowerInvariant()
                 ToAddresses = @($message.toRoles | ForEach-Object { $record.Identity.Roles[$_].Upn.ToLowerInvariant() } | Sort-Object)
                 CcAddresses = @($message.ccRoles | ForEach-Object { $record.Identity.Roles[$_].Upn.ToLowerInvariant() } | Sort-Object)
-                Subject = "$($message.subject) [M365Seed:$namespace]"; BodyHtml = $message.bodyHtml; AssetRefs = @($message.assetRefs)
+                Subject = $message.subject; BodyHtml = $message.bodyHtml; AssetRefs = @($message.assetRefs)
                 Marker = Get-SeedFingerprint @{ context = $Context; runId = $RunId; thread = $thread.id; message = $message }
                 InitialRequest = $null; Assets = @{}
             }
@@ -534,10 +533,8 @@ function Get-SeedOutlookProof {
             ObjectId = $snapshot.presenterMessageId; DataFingerprint = $Operation.DataFingerprint; EvidenceFingerprint = Get-SeedFingerprint $snapshot }
     }
     if ($null -ne $Outlook.RunState -and $Outlook.RunState.status -cne 'Planned') { throw 'Seed.Outlook.State: No partial resume.' }
-    foreach ($op in $Outlook.Operations) {
-        foreach ($mailbox in $Outlook.Inboxes.Keys) {
-            if (@(Get-SeedOutlookCollection $Session $mailbox subject $op.OutlookScope.Subject).Count -ne 0) { throw 'Seed.Outlook.Collision: Existing run subjects are never adopted without a complete exact receipt.' }
-        }
+    foreach ($mailbox in $Outlook.Inboxes.Keys) {
+        if (@(Get-SeedOutlookCollection $Session $mailbox subject $Operation.OutlookScope.Subject).Count -ne 0) { throw 'Seed.Outlook.Collision: Existing run subjects are never adopted without a complete exact receipt.' }
     }
     return @{ State = 'Absent'; AbsenceVerified = $true; PresenterVerified = $true }
 }
