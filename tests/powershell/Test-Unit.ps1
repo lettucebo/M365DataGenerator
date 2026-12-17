@@ -1284,6 +1284,13 @@ namespace SeedTestSdk {
             Assert-True (-not (Test-Path -LiteralPath $fixture.Config.personas.bindingPath))
             Assert-True (-not (Test-Path -LiteralPath ($fixture.Config.personas.bindingPath + '.journal.json')))
         }
+        Test-Case 'Existing direct identity rejects the configured admin operator UPN before Graph reads' {
+            $fixture = New-TestDirectExistingFixture (Join-Path $scratch 'existing-direct-admin-operator')
+            $fixture.Config.adminAuth.adminOperatorUpn = $fixture.Config.personas.accountMappings.alice
+            $session = New-TestSession $fixture.Stub
+            Assert-Throws { Resolve-SeedIdentityContext -Session $session -Config $fixture.Config -Personas $fixture.Pack -Scenario $scenario -Binding $null -PersonaPackFingerprint $hash } '^Seed.Binding.Identity:' | Out-Null
+            Assert-Equal $fixture.Stub.Ledger.Count 0
+        }
         Test-Case 'Existing direct identity rejects profile or manager requests and residual journal before any Graph read' {
             foreach ($field in @('profile','managerRef')) {
                 $fixture = New-TestDirectExistingFixture (Join-Path $scratch ('existing-direct-' + $field))

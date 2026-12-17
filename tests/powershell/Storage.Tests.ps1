@@ -24,6 +24,8 @@ function Add-StorageZipEntry([byte[]]$Bytes, [string]$Name, [string]$Content) {
         $stream.Write($Bytes, 0, $Bytes.Length); $stream.Position = 0
         $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Update, $true)
         try {
+            $existing = $archive.GetEntry($Name)
+            if ($null -ne $existing) { $existing.Delete() }
             $output = $archive.CreateEntry($Name, [IO.Compression.CompressionLevel]::Optimal).Open()
             try { $entryBytes = [Text.Encoding]::UTF8.GetBytes($Content); $output.Write($entryBytes, 0, $entryBytes.Length) } finally { $output.Dispose() }
         } finally { $archive.Dispose() }
@@ -51,7 +53,7 @@ function Invoke-StoragePendingRead($Model, [string]$Stage) {
         throw (New-GraphStubError $pending.Status)
     }
 }
-function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePointDocx) {
+function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePointDocx, [switch]$SharePointXlsx) {
     $dir = Join-Path $storageScratch ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     if ($SharePointDocx) {
@@ -60,6 +62,17 @@ function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePoi
             'word/document.xml' = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Property promotion test</w:t></w:r></w:p></w:body></w:document>'
         }
         [IO.File]::WriteAllBytes((Join-Path $dir 'source.docx'), $docxBytes)
+    }
+    if ($SharePointXlsx) {
+        $xlsxBytes = New-StorageZipBytes @{
+            '[Content_Types].xml' = '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>'
+            '_rels/.rels' = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+            'xl/workbook.xml' = '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Data" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></sheets></workbook>'
+            'xl/_rels/workbook.xml.rels' = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>'
+            'xl/sharedStrings.xml' = '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Approved</t></si></sst>'
+            'xl/worksheets/sheet1.xml' = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>'
+        }
+        [IO.File]::WriteAllBytes((Join-Path $dir 'source.xlsx'), $xlsxBytes)
     }
     $c = Get-Content (Join-Path $root 'tests\fixtures\managed-config.json') -Raw | ConvertFrom-Json -AsHashtable
     $s = Get-Content (Join-Path $root 'tests\fixtures\scenario.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -71,6 +84,10 @@ function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePoi
     if ($SharePointDocx) {
         $a.Remove('workbookId'); $a.localPath = 'source.docx'; $a.sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($docxBytes)).ToLowerInvariant()
         $a.mediaType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'; $a.destination.name = 'Shared.docx'
+    }
+    if ($SharePointXlsx) {
+        $a.Remove('workbookId'); $a.localPath = 'source.xlsx'; $a.sha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($xlsxBytes)).ToLowerInvariant()
+        $a.mediaType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'; $a.destination.name = 'Shared.xlsx'
     }
     $s.assets += $a; $s.sharepoint.sites[0].assetRefs = @('shared')
     $s.sharepoint.sites[0].lists[0].columns += @(
@@ -121,6 +138,16 @@ function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePoi
         $storedBytes = [byte[]]$Bytes
         if ($model.Fault -ceq 'PropertyPromotion' -and $Drive -cne 'od' -and $Name -ilike '*.docx') {
             $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes 'customXml/item1.xml' '<metadata>SharePoint promoted property</metadata>')
+            $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes '[trash]/0000.dat' 'SharePoint temporary metadata')
+        }
+        if ($model.Fault -ceq 'PropertyPromotionContent' -and $Drive -cne 'od' -and $Name -ilike '*.xlsx') {
+            $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes 'xl/sharedStrings.xml' '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>Rejected</t></si></sst>')
+        }
+        if ($model.Fault -ceq 'PropertyPromotionRelationships' -and $Drive -cne 'od' -and $Name -ilike '*.xlsx') {
+            $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes 'xl/_rels/workbook.xml.rels' '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/changed.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>')
+        }
+        if ($model.Fault -ceq 'PropertyPromotionCustomXmlRelationship' -and $Drive -cne 'od' -and $Name -ilike '*.xlsx') {
+            $storedBytes = [byte[]](Add-StorageZipEntry $storedBytes 'xl/_rels/workbook.xml.rels' '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/></Relationships>')
         }
         $model.Items[$id] = @{
             id = $id; name = $Name; eTag = "$id-v1"; cTag = "$id-content-v1"; size = $storedBytes.Length
@@ -683,6 +710,7 @@ try {
         $sourceDocument = Get-StorageZipEntryBytes ([IO.File]::ReadAllBytes($storage.Assets.shared.Path)) 'word/document.xml'
         $remoteDocument = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'word/document.xml'
         $null = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'customXml/item1.xml'
+        $null = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) '[trash]/0000.dat'
         Assert-Equal ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceDocument))) ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($remoteDocument)))
         Assert-True ([long]$file.size -ne $operation.StorageScope.Size)
         Assert-True ($file.file.hashes.sha256Hash -cne $operation.StorageScope.Sha256)
@@ -691,6 +719,23 @@ try {
         Assert-Equal $snapshot.remoteSha256 $file.file.hashes.sha256Hash
         Assert-Equal $snapshot.size $file.size
         Assert-True (Test-SeedStorage -Session $e.Session -Adapter $a).Verified
+    }
+    Test-Case 'Storage rejects SharePoint XLSX Property Promotion that changes shared strings' {
+        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionContent'; $a = Get-StorageTestAdapter $e
+        $failure = $null
+        try { Start-StorageTestRun $e $a | Out-Null } catch { $failure = $_.Exception }
+        Assert-True ($null -ne $failure)
+        Assert-Equal $failure.Data['SeedDiagnostic'].ErrorCode 'Seed.Storage.Content'
+    }
+    Test-Case 'Storage rejects SharePoint XLSX Property Promotion that alters workbook worksheet relationships' {
+        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionRelationships'; $a = Get-StorageTestAdapter $e
+        $failure = $null
+        try { Start-StorageTestRun $e $a | Out-Null } catch { $failure = $_.Exception }
+        Assert-True ($null -ne $failure)
+        Assert-Equal $failure.Data['SeedDiagnostic'].ErrorCode 'Seed.Storage.Content'
+
+        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionCustomXmlRelationship'; $a = Get-StorageTestAdapter $e
+        Assert-True (Start-StorageTestRun $e $a).Verified
     }
     Test-Case 'Storage preflight blocks wrong Presenter drive ownership and foreign pagination without writes' {
         foreach ($fault in @('DriveOwner', 'Pagination', 'Profile')) {

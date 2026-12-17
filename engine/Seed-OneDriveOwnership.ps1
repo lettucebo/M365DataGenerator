@@ -101,18 +101,101 @@ function Get-SeedStorageFileSnapshot {
                 $remoteZip = [IO.Compression.ZipArchive]::new($remoteStream, [IO.Compression.ZipArchiveMode]::Read, $false)
                 $sourceStream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($Storage.Assets[$scope.AssetId].Path), $false)
                 $sourceZip = [IO.Compression.ZipArchive]::new($sourceStream, [IO.Compression.ZipArchiveMode]::Read, $false)
-                $extension = [IO.Path]::GetExtension($scope.Name).ToLowerInvariant()
-                $parts = @(switch ($extension) {
-                    '.docx' { 'word/document.xml' }
-                    '.xlsx' { 'xl/workbook.xml' }
-                    '.pptx' { 'ppt/presentation.xml' }
-                })
-                if ($extension -ceq '.xlsx') {
-                    $parts += @($sourceZip.Entries | Where-Object { $_.FullName -like 'xl/worksheets/*.xml' } | ForEach-Object FullName)
+                $isPropertyPromotionMetadata = {
+                    param([string]$Name)
+                    $Name -clike 'docProps/*' -or $Name -clike 'customXml/*' -or
+                        $Name.StartsWith('[trash]/', [StringComparison]::Ordinal)
                 }
-                foreach ($part in $parts) {
-                    $remoteEntry = $remoteZip.GetEntry($part); $sourceEntry = $sourceZip.GetEntry($part)
-                    if ($null -eq $remoteEntry -or $null -eq $sourceEntry) { throw 'Missing OOXML part.' }
+                $mainRelationshipParts = @(
+                    '_rels/.rels',
+                    'word/_rels/document.xml.rels',
+                    'xl/_rels/workbook.xml.rels',
+                    'ppt/_rels/presentation.xml.rels'
+                )
+                $getXmlEntry = {
+                    param($Entry)
+                    $input = $Entry.Open()
+                    try {
+                        $reader = [IO.StreamReader]::new($input)
+                        try { [xml]$reader.ReadToEnd() } finally { $reader.Dispose() }
+                    } finally { $input.Dispose() }
+                }
+                $getProtectedRelationships = {
+                    param($Entry)
+                    $document = & $getXmlEntry $Entry
+                    @($document.SelectNodes('/*[local-name()="Relationships"]/*[local-name()="Relationship"]') | Where-Object {
+                        $type = $_.GetAttribute('Type'); $target = $_.GetAttribute('Target')
+                        -not ($type.EndsWith('/customXml', [StringComparison]::Ordinal) -or
+                            $type.EndsWith('/custom-properties', [StringComparison]::Ordinal) -or
+                            $type.EndsWith('/extended-properties', [StringComparison]::Ordinal) -or
+                            $type.EndsWith('core-properties', [StringComparison]::Ordinal) -or
+                            $target -cmatch '(^|/)customXml/|(^|/)docProps/')
+                    } | ForEach-Object {
+                        [pscustomobject]@{
+                            Id = $_.GetAttribute('Id'); Type = $_.GetAttribute('Type')
+                            Target = $_.GetAttribute('Target'); TargetMode = $_.GetAttribute('TargetMode')
+                        }
+                    } | Sort-Object Id, Type, Target, TargetMode -CaseSensitive)
+                }
+                $sourceParts = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+                foreach ($entry in $sourceZip.Entries) {
+                    if (& $isPropertyPromotionMetadata $entry.FullName) { continue }
+                    if ($sourceParts.ContainsKey($entry.FullName)) { throw 'Duplicate source OOXML part.' }
+                    $sourceParts.Add($entry.FullName, $entry)
+                }
+                $remoteParts = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+                foreach ($entry in $remoteZip.Entries) {
+                    if (& $isPropertyPromotionMetadata $entry.FullName) { continue }
+                    if ($remoteParts.ContainsKey($entry.FullName)) { throw 'Duplicate remote OOXML part.' }
+                    $remoteParts.Add($entry.FullName, $entry)
+                }
+                if ($sourceParts.Count -ne $remoteParts.Count) { throw 'OOXML protected part set differs.' }
+                foreach ($sourceEntry in $sourceParts.Values) {
+                    if (-not $remoteParts.ContainsKey($sourceEntry.FullName)) { throw 'Missing or undeclared OOXML part.' }
+                    $remoteEntry = $remoteParts[$sourceEntry.FullName]
+                    if ($sourceEntry.FullName -ceq '[Content_Types].xml') {
+                        $sourceTypes = & $getXmlEntry $sourceEntry; $remoteTypes = & $getXmlEntry $remoteEntry
+                        foreach ($rule in @(@{ Node = 'Override'; Key = 'PartName' }, @{ Node = 'Default'; Key = 'Extension' })) {
+                            foreach ($expected in @($sourceTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='$($rule.Node)']"))) {
+                                if ($rule.Node -ceq 'Override' -and $expected.GetAttribute($rule.Key) -cmatch '^/(docProps|customXml|\[trash\])/') { continue }
+                                $actual = @($remoteTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='$($rule.Node)']") |
+                                    Where-Object { if ($rule.Node -ceq 'Default') { $_.GetAttribute($rule.Key) -ieq $expected.GetAttribute($rule.Key) } else { $_.GetAttribute($rule.Key) -ceq $expected.GetAttribute($rule.Key) } })
+                                if ($actual.Count -ne 1 -or $actual[0].GetAttribute('ContentType') -cne $expected.GetAttribute('ContentType')) { throw 'OOXML content type declaration differs.' }
+                            }
+                        }
+                        $sourceDefaults = @($sourceTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='Default']"))
+                        $remoteDefaults = @($remoteTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='Default']"))
+                        if ($sourceDefaults.Count -ne $remoteDefaults.Count) { throw 'OOXML content type declaration differs.' }
+                        foreach ($actual in $remoteDefaults) {
+                            $sameKey = @($remoteDefaults | Where-Object { $_.GetAttribute('Extension') -ieq $actual.GetAttribute('Extension') })
+                            $expected = @($sourceDefaults | Where-Object { $_.GetAttribute('Extension') -ieq $actual.GetAttribute('Extension') })
+                            if ($sameKey.Count -ne 1 -or $expected.Count -ne 1 -or
+                                $expected[0].GetAttribute('ContentType') -cne $actual.GetAttribute('ContentType')) {
+                                throw 'OOXML content type declaration differs.'
+                            }
+                        }
+                        foreach ($actual in @($remoteTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='Override']"))) {
+                            if ($actual.GetAttribute('PartName') -cmatch '^/(docProps|customXml|\[trash\])/') { continue }
+                            $expected = @($sourceTypes.SelectNodes("/*[local-name()='Types']/*[local-name()='Override']") | Where-Object { $_.GetAttribute('PartName') -ceq $actual.GetAttribute('PartName') })
+                            if ($expected.Count -ne 1 -or $expected[0].GetAttribute('ContentType') -cne $actual.GetAttribute('ContentType')) { throw 'OOXML content type declaration differs.' }
+                        }
+                        continue
+                    }
+                    if ($mainRelationshipParts -ccontains $sourceEntry.FullName) {
+                        $sourceRelationships = @(& $getProtectedRelationships $sourceEntry)
+                        $remoteRelationships = @(& $getProtectedRelationships $remoteEntry)
+                        if ($sourceRelationships.Count -ne $remoteRelationships.Count) { throw 'OOXML protected relationship set differs.' }
+                        for ($i = 0; $i -lt $sourceRelationships.Count; $i++) {
+                            $sourceRelationship = $sourceRelationships[$i]; $remoteRelationship = $remoteRelationships[$i]
+                            if ($sourceRelationship.Id -cne $remoteRelationship.Id -or
+                                $sourceRelationship.Type -cne $remoteRelationship.Type -or
+                                $sourceRelationship.Target -cne $remoteRelationship.Target -or
+                                $sourceRelationship.TargetMode -cne $remoteRelationship.TargetMode) {
+                                throw 'Changed OOXML protected relationship.'
+                            }
+                        }
+                        continue
+                    }
                     $remotePart = $remoteEntry.Open(); $sourcePart = $sourceEntry.Open()
                     try {
                         $remotePartHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($remotePart))

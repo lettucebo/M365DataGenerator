@@ -5,7 +5,7 @@ foreach ($file in @('Seed-OneDriveOwnership', 'Invoke-SeedSharePoint', 'Invoke-U
     if (Test-Path -LiteralPath $path) { . $path }
 }
 function Copy-OutlookValue($v) { $v | ConvertTo-Json -Depth 100 | ConvertFrom-Json -AsHashtable -DateKind String }
-function New-OutlookEnvironment([switch]$WithAssets, [switch]$Branch) {
+function New-OutlookEnvironment([switch]$WithAssets, [switch]$Branch, [switch]$CaseVariantSubjects) {
     $dir = Join-Path $outlookScratch ([guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $dir | Out-Null
     foreach ($file in @('personas.json', 'alice.jpg', 'bob.jpg', 'rights.txt')) {
@@ -34,6 +34,7 @@ function New-OutlookEnvironment([switch]$WithAssets, [switch]$Branch) {
         toRoles = @('Lead', 'Analyst'); ccRoles = @('Presenter'); subject = 'Re: Metrics'
         bodyHtml = '<p>Decision: <em>approved</em>. Use 12 units.<br>Owner: Lead.</p>'; assetRefs = @()
     }
+    if ($CaseVariantSubjects) { $s.outlook.threads[0].messages[2].subject = 're: Metrics' }
     if ($Branch) { $s.outlook.threads[0].messages[2].parentId = 'mail-1' }
     if (-not $WithAssets) {
         $s.Remove('onedrive'); $s.Remove('workbooks'); $s.assets = @()
@@ -337,6 +338,17 @@ try {
         $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
         Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
+    }
+    Test-Case 'Outlook collections keep case-distinct subjects separate and detect extra mail' {
+        $e = New-OutlookEnvironment -CaseVariantSubjects; $a = Get-OutlookTestAdapter $e
+        $run = Start-OutlookTestRun $e $a
+        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -ceq 'Re: Metrics' }).Count 1
+        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -ceq 're: Metrics' }).Count 1
+        $e.Model.Mail[$e.Model.Presenter].unrelated = @{
+            id = 'unrelated-case'; subject = 're: Metrics'; internetMessageId = '<unrelated-case@example.invalid>'
+        }
+        $outlook = Get-SeedOutlookRecord $e.Session $a
+        Assert-Throws { Test-SeedOutlookCollections $e.Session $outlook } 'Seed.Outlook.Collection' | Out-Null
     }
     Test-Case 'Outlook real Storage provenance late resolves links under one global approval' {
         $e = New-OutlookEnvironment -WithAssets

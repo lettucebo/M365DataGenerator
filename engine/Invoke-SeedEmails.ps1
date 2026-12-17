@@ -542,8 +542,8 @@ function Get-SeedOutlookProof {
 function Test-SeedOutlookCollections {
     param($Session, $Outlook)
     foreach ($mailbox in $Outlook.Inboxes.Keys) {
-        foreach ($subject in @($Outlook.Operations.OutlookScope.Subject | Sort-Object -Unique)) {
-            $actual = @(Get-SeedOutlookCollection $Session $mailbox subject $subject | ForEach-Object { $_.id } | Sort-Object)
+        foreach ($subject in @($Outlook.Operations.OutlookScope.Subject | Sort-Object -CaseSensitive -Unique)) {
+            $actual = @(Get-SeedOutlookCollection $Session $mailbox subject $subject | Where-Object { $_.subject -ceq $subject } | ForEach-Object { $_.id } | Sort-Object)
             $expected = @()
             foreach ($op in $Outlook.Operations) {
                 if ($op.OutlookScope.Subject -cne $subject) { continue }

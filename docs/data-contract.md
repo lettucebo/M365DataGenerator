@@ -24,11 +24,11 @@ people[]: personaId（唯一必填）,identityHint?:{displayName?,alias?},
           profile?:{jobTitle?,department?,companyName?,officeLocation?}|null,managerRef?
 ```
 
-沒有 `avatarAssets`、`avatarAssetId`、`licenseProfile`，也沒有 UPN／密碼／使用地區：Existing 不碰照片、授權與帳號識別。`identityHint` 是給人閱讀的姓名／alias 提示（不得含 `@` 或 GUID），**不是帳號 provenance，也不單獨決定帳號**；實際帳號由私有 config 的 `personas.accountMappings` 指定。只有指定的 UPN 不存在（404）且尚未綁定時，初始化才以它做有界精確查找（完整姓名或 alias 相等；不做拼音／模糊）並**提議**更正，仍須使用者在整批預覽確認；多筆／相似／找不到由使用者在本機選擇。`profile` 省略或整體為 `null` 表示完全不修改；object 內存在的欄位是 1–128 字元、無控制字元的文字。`managerRef` 為 personaId，或省略／`null` 表示不修改 manager（Existing 不會移除既有主管）；被指名的人必須也在同批所選人員內，工具不自動擴大名單。
+沒有 `avatarAssets`、`avatarAssetId`、`licenseProfile`，也沒有 UPN／密碼／使用地區：Existing 不碰照片、授權與帳號識別。`identityHint` 是給人閱讀的姓名／alias 提示（不得含 `@` 或 GUID），**不是帳號 provenance，也不單獨決定帳號**；實際帳號由私有 config 的 `personas.accountMappings` 指定。只有指定的 UPN 不存在（404）且尚未綁定時，初始化才以它做有界精確查找（完整姓名或 alias 相等；不做拼音／模糊）並**提議**更正，仍須使用者在整批預覽確認；多筆／相似／找不到由使用者在本機選擇。省略 `profile` 表示完全不修改；object 內存在的欄位是 1–128 字元、無控制字元的文字。`managerRef` 為 personaId，或省略／`null` 表示不修改 manager（Existing 不會移除既有主管）；被指名的人必須也在同批所選人員內，工具不自動擴大名單。
 
 `personas\m365-sample` 的 16 個姓名／alias 取自 Microsoft Learn 的公開示意圖，**不承諾任何租用戶的名單相同**；`personas\existing-template` 只有三個邏輯角色。兩者都不含照片。`identityHint`／`profile` 的職稱與部門是本工具的 Demo 設計，不是 Microsoft 官方 profile。
 
-若 Scenario 實際引用的每位 persona 都沒有 `profile`（省略或 `null`）且
+若 Scenario 實際引用的每位 persona 都省略 `profile`，且
 `managerRef` 省略或 `null`，該 pack 可走 **Existing 零修改直讀模式**；
 `accountMappings` 指定的 UPN 是唯一輸入，工具不執行 `InitializePersonas`、
 不建立 binding，並以 GET 讀回帳號與實際 manager。任何被引用 persona 要求

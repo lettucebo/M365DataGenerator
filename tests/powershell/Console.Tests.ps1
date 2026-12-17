@@ -381,6 +381,19 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         }
     }
+    Test-Case 'Console blocks identical Team and SharePoint display names before global preflight or writes' {
+        $e = New-ConsoleLifecycle -Workload Teams
+        $scenario = Read-SeedConsoleJson $e.PackPath
+        $fixture = Read-SeedConsoleJson (Join-Path $root 'tests\fixtures\scenario.json')
+        $scenario.sharepoint = $fixture.sharepoint
+        $scenario.sharepoint.sites[0].displayName = $scenario.scenario.title.ToUpperInvariant()
+        $scenario | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.PackPath -Encoding utf8
+        $r = Invoke-SeedConsole -Mode Preflight -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth
+        Assert-ConsoleExit $r 2
+        Assert-Equal $r.Summary.ErrorCode 'Seed.Preflight.Collision'
+        Assert-True (-not $r.Summary.ContainsKey('Plan') -or @($r.Summary.Plan).Count -eq 0)
+        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
+    }
     Test-Case 'Console Direct Existing Preflight RunAll and Verify without initialization binding' {
         $e = New-ConsoleDirectExistingLifecycle
         $preflight = Invoke-SeedConsole -Mode Preflight -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth

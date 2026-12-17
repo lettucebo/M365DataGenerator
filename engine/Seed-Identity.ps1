@@ -52,7 +52,7 @@ function Resolve-SeedIdentityContext {
             $person = $matches[0]
             if ($person.Contains('profile') -or $null -ne $person['managerRef']) { throw 'Seed.Binding.Missing: Persona pack requests profile or manager changes; run InitializePersonas first.' }
             $upn = [string]$Config.personas.accountMappings[$personaId]
-            if ($upn -ieq $Config.presenterUpn -or -not $mappedUpns.Add($upn)) { throw 'Seed.Binding.Identity: Presenter or duplicate UPN mappings cannot be used for direct Existing resolution.' }
+            if ($upn -ieq $Config.presenterUpn -or ($Config.Contains('adminAuth') -and $Config.adminAuth.Contains('adminOperatorUpn') -and $upn -ieq $Config.adminAuth.adminOperatorUpn) -or -not $mappedUpns.Add($upn)) { throw 'Seed.Binding.Identity: Presenter or duplicate UPN mappings cannot be used for direct Existing resolution.' }
             $actors += @{ Role = $role; PersonaId = $personaId; Upn = $upn }
         }
         foreach ($actor in $actors) {

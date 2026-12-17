@@ -444,6 +444,13 @@ function Invoke-SeedConsole {
                     $operations += @($adapter.Operations); $requests += @($adapter.Requests)
                     foreach ($workload in $adapter.ResourceChecks.Keys) { $checks[$workload] = $adapter.ResourceChecks[$workload] }
                 }
+                $teamNames = @($operations | Where-Object { $_.TargetKey -ceq 'teams/team' } | ForEach-Object { $_.TeamsScope.Body.displayName })
+                $siteNames = @($operations | Where-Object { $_.TargetKey -clike 'sharepoint/*/group' } | ForEach-Object { $_.StorageScope.Body.displayName })
+                foreach ($teamName in $teamNames) {
+                    if (@($siteNames | Where-Object { $_ -ieq $teamName }).Count -gt 0) {
+                        throw 'Seed.Preflight.Collision: Team displayName and SharePoint site displayName cannot be identical in the same run.'
+                    }
+                }
                 if (Test-Path -LiteralPath $statePath) {
                     $state = Get-SeedRunState -Path $statePath -RunId $config.runId -Context $context -Operations $operations -ForImport
                     Set-SeedConsoleAdapterState $session $adapters $state
