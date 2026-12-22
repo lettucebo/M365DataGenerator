@@ -48,7 +48,7 @@ foreach ($area in @('Personas','Storage','Outlook','Teams','Console')) {
 }
 $scratch = Join-Path ([IO.Path]::GetFullPath($ScratchRoot)) ('t8-test-only-' + [guid]::NewGuid().ToString('N'))
 $null = [IO.Directory]::CreateDirectory($scratch)
-$personaScratch = $scratch; $storageScratch = $scratch; $outlookScratch = $scratch; $teamsScratch = $scratch
+$personaScratch = $scratch; $storageScratch = $scratch; $outlookScratch = $scratch; $teamsScratch = $scratch; $consoleScratch = $scratch
 
 function New-IntegrationEnvironment([string]$Selection = 'all') {
     $e = New-PersonaTestEnvironment
@@ -113,6 +113,7 @@ function Connect-IntegrationModels($E) {
     $scenario = Read-SeedConsoleJson (Join-Path (Split-Path $storage.PreparedPath -Parent) 'scenario.json')
     $base = Read-SeedConsoleJson (Join-Path $root 'tests\fixtures\scenario.json')
     $scenario.outlook = $base.outlook; $scenario.teams = $base.teams
+    $scenario.outlook.threads[0].messages[0].bodyHtml += '<p><a href="{{asset:metrics}}">Metrics workbook</a></p>'
     $scenario.teams.channels[0].messages[0].assetRefs = @('shared')
     $scenario.teams.channels[0].messages[0].bodyHtml += '<p><a href="{{asset:shared}}">Shared workbook</a></p>'
     if ($E.Selection -cne 'all') {
@@ -185,13 +186,15 @@ function Connect-IntegrationModels($E) {
         if ($scenario.Contains($w)) { $roles += @(Get-SeedRequiredAppRoles $w) }
     }
     if ($scenario.Contains('sharepoint') -and $scenario.assets.Count) { $roles += 'Files.ReadWrite.All' }
+    if ($E.Selection -ceq 'outlook') { $roles = @('User.Read.All', 'Mail.ReadWrite', 'Mail.Send') }
+    if ($E.Selection -ceq 'teams') { $roles = @('User.Read.All', 'Group.ReadWrite.All', 'Teamwork.Migrate.All', 'TeamMember.ReadWrite.All', 'ChannelMessage.Read.All') }
     $E.AppOptions = New-ConsoleAuth $E.Config $E.Trace $router @($roles | Sort-Object -Unique)
     $E.AppOptions.UploadTransport = $uploadRouter
 }
-function Invoke-IntegrationRun($E, [string]$Mode = 'RunAll', [switch]$WithoutConsent) {
+function Invoke-IntegrationRun($E, [string]$Mode = 'RunAll') {
+    $E.LastHost = [SeedTestHost]::new()
     $args = @{ Mode=$Mode; ConfigPath=$E.ConfigPath; PackPath=$E.PackPath; NonInteractive=$true
-        ConsoleHost=[SeedTestHost]::new(); AppOptions=$E.AppOptions }
-    if (-not $WithoutConsent) { $args.ConfirmTarget = "$($E.Config.tenantId)/$($E.Config.runId)" }
+        ConsoleHost=$E.LastHost; AppOptions=$E.AppOptions; ConfirmTarget="$($E.Config.tenantId)/$($E.Config.runId)" }
     Invoke-SeedConsole @args
 }
 function Assert-IntegrationNoWrites($E) {
@@ -244,11 +247,13 @@ function Assert-IntegrationNoPersonaWrites($E) {
         ($_.Path -eq '/users' -or $_.Path -match '^/users/[^/]+(?:$|/(?:photo|manager|assignLicense))') }).Count -eq 0)
 }
 try {
+    foreach ($file in (Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.Integration.ps1' | Sort-Object Name)) { . $file.FullName }
     Test-Case 'integration Initialize binding then all real adapters complete and exact second RunAll plus Verify write nothing' {
         $e = New-IntegrationEnvironment
         $init = Initialize-IntegrationPersonas $e
         Assert-Equal $init.Summary.Personas.Created 2
         Connect-IntegrationModels $e
+        $e.Storage.Fault = 'OfficeViewer'
         $pre = Invoke-IntegrationRun $e Preflight
         Assert-ConsoleExit $pre 0; Assert-IntegrationNoWrites $e
         Assert-True (-not (Test-Path -LiteralPath (Join-Path $e.Folder 'state\runs\training01\run-state.json')))
@@ -275,12 +280,25 @@ try {
         Assert-Equal $post.mentions[0].mentioned.user.id $e.Binding.users.bob.objectId
         Assert-Equal $post.mentions[0].mentionText $e.Binding.users.bob.profile.displayName
         Assert-True (@($e.Storage.Items.Values | Where-Object { $_.ContainsKey('Bytes') }).Count -eq 2)
-        Assert-True (($e.Outlook.Sent[0].Message.body.content) -match 'https://example.sharepoint.com/files/')
-        Assert-True ((@($e.Teams.Messages.Values | Where-Object replyToId -eq $null)[0].body.content) -match 'https://example.sharepoint.com/files/')
+        $mail = $e.Outlook.Sent[0].Message.body.content
+        $team = (@($e.Teams.Messages.Values | Where-Object replyToId -eq $null)[0]).body.content
+        $mailHref = [regex]::Match($mail, 'href="([^"]+)"').Groups[1].Value
+        $teamHref = [regex]::Match($team, 'href="([^"]+)"').Groups[1].Value
+        foreach ($href in @($mailHref, $teamHref)) {
+            Assert-True ($href -match '^https://example\.sharepoint\.com/_layouts/15/Doc\.aspx\?sourcedoc=')
+            Assert-True ($href -match '&amp;file=' -and $href -match '&amp;action=default' -and $href -match '&amp;mobileredirect=true')
+            Assert-True ($href -notmatch '&(?!amp;)')
+        }
+        $metrics = @($e.Scenario.assets | Where-Object id -ceq 'metrics')[0]
+        $shared = @($e.Scenario.assets | Where-Object id -ceq 'shared')[0]
+        Assert-True ($mailHref.Contains('&amp;file=' + [uri]::EscapeDataString($metrics.destination.name) + '&amp;'))
+        Assert-True ($teamHref.Contains('&amp;file=' + [uri]::EscapeDataString($shared.destination.name) + '&amp;'))
         Assert-SeedResourceLinks -Links $r.Summary.ResourceLinkIndex -Scenario $e.Scenario
         foreach ($kind in @('site','documentLibrary','list','team','channel')) {
             Assert-True (@($r.Summary.ResourceLinkIndex | Where-Object kind -eq $kind).Count -gt 0) "Missing actual $kind link."
         }
+        $output = $e.LastHost.Terminal.Lines -join "`n"
+        foreach ($link in $r.Summary.ResourceLinkIndex) { Assert-True ($output.Contains($link.webUrl)) "Missing terminal link: $($link.logicalId)" }
         $journalHash = (Get-FileHash -LiteralPath $r.Summary.Reports.Journal).Hash
         $bindingHash = (Get-FileHash -LiteralPath $e.Config.personas.bindingPath).Hash
         $e.AppLedger.Clear()
@@ -374,14 +392,6 @@ try {
         Assert-True (@($r.Summary.Plan | Where-Object { $_.Workload -eq 'teams' -and $_.Action -eq 'Block' }).Count -gt 0)
         Assert-True (@($r.Summary.Plan | Where-Object { $_.Workload -eq 'onedrive' -and $_.Action -eq 'Create' }).Count -gt 0)
     }
-    Test-Case 'integration NonInteractive without exact approval never writes any selected workload' {
-        $e = New-IntegrationEnvironment
-        Initialize-IntegrationPersonas $e | Out-Null; Connect-IntegrationModels $e
-        $r = Invoke-IntegrationRun $e -WithoutConsent
-        Assert-ConsoleExit $r 2; Assert-IntegrationNoWrites $e
-        Assert-True (@($r.Summary.Plan).Count -gt 0)
-        Assert-True (-not (Test-Path -LiteralPath $e.Storage.StatePath))
-    }
     Test-Case 'integration accepted mail POST lost response preserves partial storage and Unknown blocks second run' {
         $e = New-IntegrationEnvironment
         Initialize-IntegrationPersonas $e | Out-Null; Connect-IntegrationModels $e
@@ -435,14 +445,25 @@ try {
         Assert-Equal $post.mentions[0].mentionText $e.Binding.users.bob.profile.displayName
         Assert-Equal $e.Model.Users[$e.Model.Ids.bob].Profile.officeLocation $null
         $journalHash = (Get-FileHash -LiteralPath $r.Summary.Reports.Journal).Hash
+        $reportHash = (Get-FileHash -LiteralPath $r.Summary.Reports.Json).Hash
         $bindingHash = (Get-FileHash -LiteralPath $e.Config.personas.bindingPath).Hash
         $e.AppLedger.Clear()
-        $again = Invoke-IntegrationRun $e
+        $again = Invoke-IntegrationRun $e -Mode Import
         Assert-ConsoleExit $again 0; Assert-IntegrationNoWrites $e
-        foreach ($count in $again.Summary.Workloads.Values) { Assert-Equal $count.Created 0; Assert-True ($count.Skipped -gt 0) }
+        $workloads = @($pre.Summary.Plan.Workload | Sort-Object -Unique)
+        Assert-True ($workloads.Count -gt 0)
+        Assert-Equal @($again.Summary.Workloads.Keys | Sort-Object) $workloads
+        foreach ($workload in $workloads) {
+            $count = $again.Summary.Workloads[$workload]
+            Assert-Equal $count.Created 0
+            Assert-Equal $count.Skipped @($pre.Summary.Plan | Where-Object Workload -eq $workload).Count
+            Assert-True ($count.Skipped -gt 0)
+        }
         $verified = Invoke-IntegrationRun $e Verify
         Assert-ConsoleExit $verified 0; Assert-IntegrationNoWrites $e
         Assert-Equal (Get-FileHash -LiteralPath $r.Summary.Reports.Journal).Hash $journalHash
+        Assert-Equal (Get-FileHash -LiteralPath $r.Summary.Reports.Json).Hash $reportHash
+        Assert-True ($again.Summary.Reports.Json -cne $r.Summary.Reports.Json)
         Assert-Equal (Get-FileHash -LiteralPath $e.Config.personas.bindingPath).Hash $bindingHash
     }
     Test-Case 'integration Existing zero-change direct mode completes Storage Outlook Teams and Verify without private binding' {
@@ -476,25 +497,6 @@ try {
         $verify = Invoke-IntegrationRun $e Verify
         Assert-ConsoleExit $verify 0; Assert-IntegrationNoWrites $e
         Assert-Equal $verify.Summary.Identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
-    }
-    Test-Case 'integration Existing direct mode blocks persona requests and residual journal without writes' {
-        foreach ($field in @('profile','managerRef')) {
-            $e = New-DirectExistingIntegrationEnvironment 2
-            $pack = Read-SeedConsoleJson $e.Config.personas.packPath
-            if ($field -eq 'profile') { $pack.people[0].profile = @{ jobTitle = 'Lead' } }
-            else { $pack.people[0].managerRef = 'bob' }
-            $pack | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.Config.personas.packPath -Encoding utf8
-            Connect-IntegrationModels $e
-            $r = Invoke-IntegrationRun $e Preflight
-            Assert-ConsoleExit $r 2; Assert-Equal $r.Summary.ErrorCode 'Seed.Binding.Missing'; Assert-IntegrationNoWrites $e
-            Assert-True (-not (Test-Path -LiteralPath (Join-Path $e.Folder 'runs\training01\prepared')))
-        }
-        $e = New-DirectExistingIntegrationEnvironment 2
-        $null = New-Item -ItemType Directory -Path (Split-Path $e.Config.personas.bindingPath -Parent) -Force
-        [IO.File]::WriteAllText($e.Config.personas.bindingPath + '.journal.json', '{}')
-        Connect-IntegrationModels $e
-        $r = Invoke-IntegrationRun $e Preflight
-        Assert-ConsoleExit $r 2; Assert-True ($r.Summary.ErrorCode -match '^Seed\.(Input\.File|Binding\.Context)$'); Assert-IntegrationNoWrites $e
     }
     Test-Case 'integration Existing batch size is the explicit selection: one, four and the public sample pack all bind exactly their selected people' {
         foreach ($count in @(1, 4)) {

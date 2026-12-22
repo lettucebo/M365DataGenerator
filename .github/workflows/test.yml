@@ -8,17 +8,19 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  UV_DEFAULT_INDEX: https://pypi.org/simple/
+  UV_NO_PROGRESS: "1"
+  PYTHONUTF8: "1"
+
 jobs:
-  offline:
+  unit:
     runs-on: windows-latest
     timeout-minutes: 60
-    defaults:
-      run:
-        shell: pwsh
-    env:
-      UV_DEFAULT_INDEX: https://pypi.org/simple/
-      UV_NO_PROGRESS: "1"
-      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,6 +57,25 @@ jobs:
       - name: PowerShell unit tests (no Graph SDK or credentials)
         run: |
           pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Unit.ps1 -Area All
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+  integration:
+    needs: unit
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.14"
+          enable-cache: false
+      - name: Restore hash-locked offline test dependencies
+        run: |
+          uv venv --python 3.15 .venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv pip sync --python .\.venv\Scripts\python.exe --require-hashes --index-url https://pypi.org/simple/ .\dev.lock
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Real runner and adapters with isolated synthetic copies only
         run: |

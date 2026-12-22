@@ -249,30 +249,6 @@ function Start-OutlookTestRun($e, $a, $storage = $null) {
     return @{ Output = $result; Plan = $plan; Operations = $ops; Checks = $checks; Map = $map }
 }
 try {
-    Test-Case 'Outlook native REST object inbox responses preserve delivery verification and zero-write reruns' {
-        $e = New-OutlookEnvironment
-        $record = Get-SeedSessionRecord $e.Session
-        $transport = $record.Transport
-        $record.Transport = {
-            param($Method, $Path, $Body, $RawBody)
-            $value = & $transport $Method $Path $Body $RawBody
-            if ($Method -ceq 'GET' -and $value -is [Collections.IDictionary]) {
-                return $value | ConvertTo-Json -Depth 100 | ConvertFrom-Json
-            }
-            return $value
-        }.GetNewClosure()
-        $a = Get-OutlookTestAdapter $e
-        $run = Start-OutlookTestRun $e $a
-        Assert-True $run.Output.Verified
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $null = Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap @{}
-        Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
     Test-Case 'Outlook native REST object with an empty inbox ID is still rejected before writes' {
         $e = New-OutlookEnvironment
         $record = Get-SeedSessionRecord $e.Session
@@ -294,145 +270,6 @@ try {
             "<html><head><style>body{display:none}</style></head><body>$expected</body></html>",
             ($expected + '<p>Quoted decision: rejected.</p>'), '<p>{{asset:unknown}}</p>', '<p>incomplete'
         )) { Assert-Throws { Compare-SeedOutlookBody $expected $actual } 'Seed.Outlook.Body' | Out-Null }
-    }
-    Test-Case 'Outlook three actual authors complete delivery then full rerun and readonly Verify have zero writes' {
-        Assert-True ([bool](Get-Command Get-SeedOutlookAdapter -ErrorAction SilentlyContinue)) 'T4 Outlook adapter is not implemented.'
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-        $run = Start-OutlookTestRun $e $a
-        Assert-True $run.Output.Verified
-        Assert-Equal @($run.Output.Messages).Count 3
-        Assert-Equal @($run.Output.Threads).Count 1
-        Assert-Equal @($e.Model.Sent.Actor | Sort-Object -Unique).Count 3
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ne 'GET' }).Count 3
-        Assert-True (@($e.Model.Ledger | Where-Object { $_.Method -ne 'GET' -and $_.Path -like "*/$($e.Model.Presenter)/*" }).Count -eq 0)
-        Assert-Equal $e.Model.Sent[0].Message.subject $e.Scenario.outlook.threads[0].messages[0].subject
-        Assert-Equal $e.Model.Sent[0].Message.internetMessageHeaders[0].name 'x-m365seed-message'
-        Assert-True ($e.Model.Sent[0].Message.internetMessageHeaders[0].value -match '^[0-9a-f]{64}$')
-        foreach ($sent in $e.Model.Sent) {
-            Assert-True ($e.Config.presenterUpn -in @(@($sent.Message.toRecipients) + @($sent.Message.ccRecipients) | ForEach-Object { $_.emailAddress.address }))
-        }
-        Assert-Equal $e.Model.Sent[1].Parent $e.Model.Sent[0].InternetMessageId
-        Assert-Equal $e.Model.Sent[2].Parent $e.Model.Sent[1].InternetMessageId
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Assert-Equal $state.status Completed
-        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        $again = Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap @{}
-        Assert-Equal $again.Messages $run.Output.Messages
-        Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 3
-    }
-    Test-Case 'Outlook repeated reply subjects locate verify and link the correct same-thread messages' {
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-        $run = Start-OutlookTestRun $e $a
-        Assert-True $run.Output.Verified
-        $expected = $e.Scenario.outlook.threads[0].messages[1].subject
-        Assert-Equal $e.Model.Sent[1].Message.subject $expected
-        Assert-Equal $e.Model.Sent[2].Message.subject $expected
-        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -CEQ $expected }).Count 2
-        Assert-Equal $e.Model.Sent[1].Parent $e.Model.Sent[0].InternetMessageId
-        Assert-Equal $e.Model.Sent[2].Parent $e.Model.Sent[1].InternetMessageId
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        Assert-True (Test-SeedOutlook -Session $e.Session -Adapter $a).Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Outlook collections keep case-distinct subjects separate and detect extra mail' {
-        $e = New-OutlookEnvironment -CaseVariantSubjects; $a = Get-OutlookTestAdapter $e
-        $run = Start-OutlookTestRun $e $a
-        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -ceq 'Re: Metrics' }).Count 1
-        Assert-Equal @($run.Output.Messages | Where-Object { $_.mailboxes[$e.Model.Presenter].subject -ceq 're: Metrics' }).Count 1
-        $e.Model.Mail[$e.Model.Presenter].unrelated = @{
-            id = 'unrelated-case'; subject = 're: Metrics'; internetMessageId = '<unrelated-case@example.invalid>'
-        }
-        $outlook = Get-SeedOutlookRecord $e.Session $a
-        Assert-Throws { Test-SeedOutlookCollections $e.Session $outlook } 'Seed.Outlook.Collection' | Out-Null
-    }
-    Test-Case 'Outlook real Storage provenance late resolves links under one global approval' {
-        $e = New-OutlookEnvironment -WithAssets
-        $storage = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-        $a = Get-OutlookTestAdapter $e
-        Assert-Equal @($a.Requests).Count 0
-        $run = Start-OutlookTestRun $e $a $storage
-        Assert-True $run.Output.Verified
-        Assert-True ($e.Model.Sent[0].Message.body.content.Contains('href="https://example.sharepoint.com/files/actual&amp;metrics.xlsx"'))
-        Assert-True (-not ($e.Model.Sent[0].Message.body.content.Contains('{{')))
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $run.Operations -ForImport
-        Set-SeedStorageRunState -Session $e.Session -Adapter $storage -RunState $state
-        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $run.Operations -ResourceChecks $run.Checks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        $map = (Invoke-UploadFiles -Session $e.Session -Adapter $storage -Plan $plan).AssetUrlMap
-        Assert-True (Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $map).Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Outlook completed receipts block false Skip on author sender recipients body headers parent and actual IDs' {
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e; Start-OutlookTestRun $e $a | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state
-        foreach ($fault in @('Author', 'Sender', 'Recipients', 'Presenter', 'Body', 'Header', 'Parent', 'MessageId', 'Mailbox', 'Profile', 'Pagination')) {
-            $e.Model.Fault = $fault
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0) "Missing block: $fault"
-            Assert-Throws { Test-SeedOutlook -Session $e.Session -Adapter $a } 'Seed.Outlook' | Out-Null
-        }
-        $e.Model.Fault = ''
-        $inbox = $e.Model.Mail[$e.Model.Presenter]
-        $duplicate = Copy-OutlookValue @($inbox.Values)[0]
-        $duplicate.id = 'extra-local-id'; $duplicate.internetMessageId = '<duplicate@example.invalid>'; $duplicate.internetMessageHeaders[0].value = $duplicate.internetMessageId
-        $inbox[$duplicate.id] = $duplicate
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0) 'Additional run message must block even when every receipted message still exists.'
-        Assert-Throws { Test-SeedOutlook -Session $e.Session -Adapter $a } 'Seed.Outlook' | Out-Null
-        $inbox.Remove($duplicate.id)
-        $changed = Copy-OutlookValue $state; $changed.results[0].objectId = 'foreign'
-        $changed | ConvertTo-Json -Depth 100 | Set-Content $e.StatePath -Encoding utf8
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0) 'Stale in-memory receipt must not hide a changed durable journal.'
-        Assert-Throws { Test-SeedOutlook -Session $e.Session -Adapter $a } 'Seed.Outlook' | Out-Null
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 3
-    }
-    Test-Case 'Outlook delayed delivery beyond the old window completes with one POST per message' {
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-        $e.Model.Polls.Clear(); $e.Model.Fault = 'DelayedLong'
-        Assert-True (Start-OutlookTestRun $e $a).Output.Verified
-        Assert-Equal $e.Model.Sent.Count 3
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 3
-        Assert-True ($e.Model.Waits.Count -gt 12)
-        Assert-Equal @($e.Model.Waits | Where-Object { $_ -ne 2 }).Count 0
-    }
-    Test-Case 'Outlook accepted timeout and accepted-but-lost sends stop Unknown without resending' {
-        foreach ($fault in @('Timeout', 'Lost', 'LostReply')) {
-            $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-            $e.Model.Polls.Clear(); $e.Model.Fault = $fault
-            Assert-Throws { Start-OutlookTestRun $e $a } 'Seed.Outlook.Stopped' | Out-Null
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal $state.status Blocked
-            Assert-Equal @($state.results | Where-Object status -eq Unknown).Count 1
-            Assert-Equal $e.Model.Sent.Count $(if ($fault -eq 'LostReply') { 2 } else { 1 })
-            Assert-True ($e.Model.Waits.Count -le 30)
-            Assert-True (($e.Model.Waits | Measure-Object -Sum).Sum -le 60)
-            Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-            Assert-Throws { Set-SeedOutlookRunState -Session $e.Session -Adapter $a -RunState $state } 'Seed.Outlook' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $e.Model.Sent.Count
-        }
-    }
-    Test-Case 'Outlook bounded delayed delivery succeeds but missing author parent stops without submitting reply' {
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e; $e.Model.Polls.Clear(); $e.Model.Fault = 'Delayed'
-        Assert-True (Start-OutlookTestRun $e $a).Output.Verified
-        Assert-True ($e.Model.Waits.Count -gt 0)
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e; $e.Model.Fault = 'DelayedParent'
-        Assert-True (Start-OutlookTestRun $e $a).Output.Verified
-        Assert-True ($e.Model.Waits.Count -gt 0)
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e; $e.Model.Fault = 'MissingParent'
-        Assert-Throws { Start-OutlookTestRun $e $a } 'Seed.Outlook.Stopped' | Out-Null
-        Assert-Equal $e.Model.Sent.Count 1
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-        Assert-Equal @($state.events | Where-Object action -eq Submit).Count 1
     }
     Test-Case 'Outlook adapter context scope roots collision and forged completed state fail closed' {
         $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
@@ -459,22 +296,6 @@ try {
         Assert-True (@($plan | Where-Object Action -eq Block).Count -gt 0)
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
     }
-    Test-Case 'Outlook initial exact request cannot replace sender subject body or Presenter recipients' {
-        foreach ($fault in @('Subject', 'Body', 'Mailbox', 'Recipients')) {
-            $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-            New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations | Out-Null
-            $r = Copy-OutlookValue $a.Requests[0]
-            switch ($fault) {
-                Subject { $r.Body.message.subject = 'foreign' }
-                Body { $r.Body.message.body.content = '<p>foreign</p>' }
-                Mailbox { $r.Path = "/users/$($e.Model.Ids.bob)/sendMail" }
-                Recipients { $r.Body.message.ccRecipients = @() }
-            }
-            Assert-Throws { New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests @($r) -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context } 'Seed.Approval.Outlook' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        }
-    }
     Test-Case 'Outlook arbitrary asset maps and unresolved tokens are rejected before any mail write' {
         $e = New-OutlookEnvironment -WithAssets
         $storage = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
@@ -493,71 +314,6 @@ try {
         Assert-Equal $state.status Blocked
         Assert-Equal @($state.results | Where-Object status -eq Unknown).Count 1
         Assert-Equal $e.Model.Sent.Count 1
-    }
-    Test-Case 'Outlook exact late binding rejects changed parent sender body headers and recipients before Submit' {
-        $e = New-OutlookEnvironment; $a = Get-OutlookTestAdapter $e
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-        New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations | Out-Null
-        New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests $a.Requests -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context | Out-Null
-        Write-SeedGraph -Session $e.Session -Request $a.Requests[0] | Out-Null
-        $o = Get-SeedOutlookRecord $e.Session $a
-        $snapshot = Get-SeedOutlookSnapshot $e.Session $o $a.Operations[0]
-        Write-SeedRunEvent -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -OperationId $a.Operations[0].OperationId -Workload outlook -Action Verify -Status Verified -ObjectId $snapshot.presenterMessageId -ReadBack $snapshot | Out-Null
-        $expected = (Get-SeedOutlookRequest $e.Session $o $a.Operations[1] @{ Assets = @{}; Parents = @{} }).Request
-        foreach ($fault in @('Parent', 'Sender', 'Body', 'Header', 'Recipients', 'Subject')) {
-            $request = Copy-OutlookValue $expected
-            switch ($fault) {
-                Parent { $request.Path = "/users/$($e.Model.Ids.bob)/messages/foreign/reply" }
-                Sender { $request.Path = $request.Path.Replace($e.Model.Ids.bob, $e.Model.Ids.charlie) }
-                Body { $request.Body.message.body.content = '<p>Wrong decision.</p>' }
-                Header { $request.Body.message.internetMessageHeaders = @(@{ name = 'x-foreign'; value = 'foreign' }) }
-                Recipients { $request.Body.message.toRecipients = @() }
-                Subject { $request.Body.message.subject = 'foreign' }
-            }
-            Assert-Throws { Write-SeedGraph -Session $e.Session -Request $request -RequestCheck $a.RequestCheck } 'Seed.Approval|Seed.Outlook' | Out-Null
-        }
-        Assert-Equal $e.Model.Sent.Count 1
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Assert-Equal @($state.events | Where-Object action -eq Submit).Count 1
-        $replacement = '<replacement-parent@example.invalid>'
-        foreach ($mailbox in $e.Model.Mail.Values) {
-            foreach ($mail in $mailbox.Values) {
-                $mail.internetMessageId = $replacement
-                $mail.internetMessageHeaders[0].value = $replacement
-            }
-        }
-        Assert-Throws { Write-SeedGraph -Session $e.Session -Request $expected -RequestCheck $a.RequestCheck } 'Seed.Approval|Seed.Outlook' | Out-Null
-        Assert-Equal $e.Model.Sent.Count 1
-    }
-    Test-Case 'Outlook Storage map copies mutations missing keys and changed remote bytes cannot authorize sending' {
-        $e = New-OutlookEnvironment -WithAssets
-        $storage = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-        $a = Get-OutlookTestAdapter $e
-        $ops = @($storage.Operations) + @($a.Operations)
-        $checks = @{ outlook = $a.ResourceChecks.outlook; onedrive = $storage.ResourceChecks.onedrive }
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $ops -ResourceChecks $checks)
-        New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $ops | Out-Null
-        New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests @($storage.Requests) -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context | Out-Null
-        $map = (Invoke-UploadFiles -Session $e.Session -Adapter $storage -Plan $plan).AssetUrlMap
-        $copy = Copy-OutlookValue $map
-        Assert-Throws { Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $copy } 'Seed.Outlook.Asset' | Out-Null
-        foreach ($field in @('webUrl', 'sourceSha256', 'resourceId', 'targetWorkload', 'presenterVerified')) {
-            $saved = $map.metrics[$field]
-            $map.metrics[$field] = $(if ($field -eq 'presenterVerified') { $false } else { 'foreign' })
-            Assert-Throws { Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $map } 'Seed.Outlook.Asset' | Out-Null
-            $map.metrics[$field] = $saved
-        }
-        $saved = $map.metrics; $map.Remove('metrics')
-        Assert-Throws { Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $map } 'Seed.Outlook.Asset' | Out-Null
-        $map.metrics = $saved
-        $e.Model.Items['asset-item'].file.hashes.sha256Hash = '0' * 64
-        Assert-Throws { Invoke-SeedEmails -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $map } 'Seed.Storage|Seed.Outlook.Asset' | Out-Null
-        Assert-Equal $e.Model.Sent.Count 0
-    }
-    Test-Case 'Outlook branch reply uses its declared parent rather than the most recent message' {
-        $e = New-OutlookEnvironment -Branch; $a = Get-OutlookTestAdapter $e
-        Assert-True (Start-OutlookTestRun $e $a).Output.Verified
-        Assert-Equal $e.Model.Sent[2].Parent $e.Model.Sent[0].InternetMessageId
     }
 } finally {
     foreach ($session in @($script:SeedSessions.Values | ForEach-Object { $_.Handle })) { Close-SeedSession $session }

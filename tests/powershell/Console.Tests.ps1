@@ -144,64 +144,6 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         } finally { [Environment]::SetEnvironmentVariable($name,$prior,'Process') }
     }
-    Test-Case 'same-client Console authenticated Outlook and Teams accept existing roles without inventing permissions' {
-        $roles = @('User.Read.All', 'Mail.ReadWrite', 'Mail.Send', 'Files.ReadWrite.All', 'Sites.ReadWrite.All',
-            'Group.ReadWrite.All', 'Teamwork.Migrate.All', 'TeamMember.ReadWrite.All', 'ChannelMessage.Read.All')
-        foreach ($workload in @('Outlook', 'Teams')) {
-            $e = New-ConsoleLifecycle $workload
-            $auth = New-ConsoleAuth $e.Config $e.Trace $e.Auth.Transport $roles
-            $terminal = [SeedTestHost]::new()
-            $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConfirmTarget "$($e.Config.tenantId)/training01" -ConsoleHost $terminal -AppOptions $auth
-            Assert-ConsoleExit $r 0
-            Assert-Equal $r.Summary.Status 'Completed'
-            Assert-True (@($e.Model.Ledger | Where-Object Method -ne GET).Count -gt 0)
-        }
-        $e = New-ConsoleLifecycle Teams
-        $auth = New-ConsoleAuth $e.Config $e.Trace $e.Auth.Transport @($roles | Where-Object { $_ -cne 'ChannelMessage.Read.All' })
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConfirmTarget "$($e.Config.tenantId)/training01" -ConsoleHost ([SeedTestHost]::new()) -AppOptions $auth
-        Assert-ConsoleExit $r 1
-        Assert-Equal $r.Summary.ErrorCode 'Seed.Auth.Token'
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-    }
-    Test-Case 'same-client Console preserves safe structured auth diagnostics in completion and JSON report' {
-        $e = New-ConsoleConfig
-        $terminal = [SeedTestHost]::new()
-        $terminal.Terminal.Answers.Add(''); $terminal.Terminal.Answers.Add('')
-        $r = Invoke-SeedConsole -Mode InitializePersonas -ConfigPath $e.Path -ConsoleHost $terminal -InteractiveProbe { $true } -AdminOptions @{
-            SdkConnect = { throw 'SECRET token=private device_code=private invalid_client AADSTS7000218 Correlation ID: dddddddd-dddd-4ddd-8ddd-dddddddddddd' }
-            SdkContext = {}; SdkRequest = {}
-        }
-        Assert-ConsoleExit $r 1
-        Assert-Equal $r.Summary.AuthDiagnostic.Stage 'SDKConnect'
-        Assert-Equal $r.Summary.AuthDiagnostic.AadstsCode 'AADSTS7000218'
-        $report = Get-Content -LiteralPath $r.Summary.Reports.Json -Raw
-        $saved = $report | ConvertFrom-Json -AsHashtable
-        Assert-Equal $saved.AuthDiagnostic $r.Summary.AuthDiagnostic
-        $output = $terminal.Terminal.Lines -join "`n"
-        Assert-True ($output -match 'SDKConnect' -and $output -match 'AADSTS7000218')
-        Assert-True (($report + $output) -notmatch 'SECRET|token=|device_code=|private')
-    }
-    Test-Case 'same-client Console missing scope diagnostic ignores extras without dumping context' {
-        $e = New-ConsoleConfig
-        $e.Config.adminAuth.clientId = $e.Config.clientId
-        $e.Config | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.Path
-        $c = $e.Config
-        $scopes = @((Get-SeedAdminScopes InitializePersonas) | Where-Object { $_ -cne 'Domain.Read.All' }) +
-            @('User.Read', 'User.Read.All', 'ChannelMessage.Read.All', 'Mail.Read', 'Directory.ReadWrite.All')
-        $ctx = @{ TenantId=$c.tenantId; ClientId=$c.clientId; Account=$c.adminAuth.adminOperatorUpn; AuthType='Delegated'; ContextScope='Process'; Scopes=$scopes; PrivateMetadata='SECRET' }
-        $terminal = [SeedTestHost]::new()
-        $terminal.Terminal.Answers.Add(''); $terminal.Terminal.Answers.Add('')
-        $r = Invoke-SeedConsole -Mode InitializePersonas -ConfigPath $e.Path -ConsoleHost $terminal -InteractiveProbe { $true } -AdminOptions @{
-            SdkConnect={}; SdkContext={ $ctx }.GetNewClosure(); SdkRequest={ throw 'No Graph call before scope validation.' }
-        }
-        Assert-ConsoleExit $r 1
-        Assert-Equal $r.Summary.ErrorCode 'Seed.Auth.Scope'
-        Assert-Equal $r.Summary.AuthDiagnostic.Stage 'ScopeValidation'
-        Assert-Equal @($r.Summary.AuthDiagnostic.MissingScopes) @('Domain.Read.All')
-        Assert-Equal @($r.Summary.AuthDiagnostic.UnexpectedScopes).Count 0
-        $report = Get-Content -LiteralPath $r.Summary.Reports.Json -Raw
-        Assert-True (($report + ($terminal.Terminal.Lines -join "`n")) -notmatch 'SECRET|PrivateMetadata|ContextScope|AuthType|ChannelMessage\.Read\.All|Mail\.Read|Directory\.ReadWrite\.All')
-    }
     Test-Case 'Console menu rejects invalid and blank choices then zero exits without auth or wait' {
         $terminal = [SeedTestHost]::new()
         foreach ($answer in @('', '99', '0')) { $terminal.Terminal.Answers.Add($answer) }
@@ -283,31 +225,6 @@ try {
         Assert-Equal $r.Summary.Status Inspected
         Assert-Equal @($trace) @('Auth')
     }
-    Test-Case 'Console admin Inspect authenticates before inventory without seed app and defaults SDK client and operator' {
-        $e = New-ConsoleConfig
-        foreach ($key in @('clientId','clientSecretEnvironmentVariable','personas','runId','adminAuth')) { $e.Config.Remove($key) }
-        $e.Config | ConvertTo-Json | Set-Content -LiteralPath $e.Path
-        $trace = [Collections.Generic.List[string]]::new()
-        $c = $e.Config; $client = '44444444-4444-4444-8444-444444444444'; $operatorId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
-        $options = @{
-            SdkConnect = { param($o) $trace.Add('Auth'); Assert-True (-not $o.ContainsKey('ClientId')) 'Use real SDK default, not an invented seed app.' }.GetNewClosure()
-            SdkContext = { @{ TenantId=$c.tenantId; ClientId=$client; Account=$c.presenterUpn; AuthType='Delegated'; ContextScope='Process'; Scopes=@('User.Read.All','RoleManagement.Read.Directory') } }.GetNewClosure()
-            SdkRequest = {
-                param($m,$p,$b,$r)
-                $trace.Add($p)
-                if ($p -like '/me?*') { return @{ id=$operatorId; userPrincipalName=$c.presenterUpn } }
-                if ($p -like '/roleManagement/*') { return @{ value=@(@{ principalId=$operatorId; directoryScopeId='/'; roleDefinition=@{ templateId='62e90394-69f5-4237-9190-012177145e10' } }) } }
-                if ($p -like '/users?*') { return @{ value=@(@{ id=$operatorId; userPrincipalName=$c.presenterUpn; displayName='Existing'; accountEnabled=$true; userType='Member'; jobTitle=$null; department=$null; companyName=$null }) } }
-                throw 'No administration writes allowed.'
-            }.GetNewClosure()
-        }
-        $terminal = [SeedTestHost]::new(); $terminal.Terminal.Answers.Add(''); $terminal.Terminal.Answers.Add('')
-        $r = Invoke-SeedConsole -Mode InspectUsers -ConfigPath $e.Path -ConsoleHost $terminal -InteractiveProbe { $true } -AdminOptions $options
-        Assert-ConsoleExit $r 0
-        Assert-Equal $trace[0] 'Auth'
-        Assert-True (($terminal.Terminal.Lines -join "`n") -match 'NotVerified')
-        Assert-Equal $r.Summary.ServiceStatus 'NotVerified'
-    }
     Test-Case 'Console success and failure summaries really block in injected PSHost until Enter' {
         foreach ($status in @('Completed','Failed','Blocked','Unknown')) {
             $terminal = [SeedTestHost]::new()
@@ -343,35 +260,6 @@ try {
         Assert-Throws { Write-SeedSummaryFiles -Summary $summary -Directory $dir } 'Seed.Summary.Exists' | Out-Null
         Assert-Equal (Get-FileHash -LiteralPath (Join-Path $dir 'summary.json')).Hash $hash
     }
-    Test-Case 'Console real Outlook lifecycle global journal full rerun and Verify preserve immutable evidence and zero writes' {
-        $e = New-ConsoleLifecycle -WithAssets
-        $args = @{ ConfigPath=$e.ConfigPath; PackPath=$e.PackPath; NonInteractive=$true; ConsoleHost=[SeedTestHost]::new(); AppOptions=$e.Auth }
-        $r = Invoke-SeedConsole -Mode RunAll @args -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 0
-        Assert-Equal $r.Summary.Status 'Completed'
-        Assert-True ($r.Summary.Workloads.outlook.Created -eq 3)
-        $journalHash = (Get-FileHash -LiteralPath $e.Model.StatePath).Hash
-        $reportHash = (Get-FileHash -LiteralPath $r.Summary.Reports.Json).Hash
-        $e.Model.Ledger.Clear()
-        $second = Invoke-SeedConsole -Mode Import @args
-        Assert-Equal $second.ExitCode 0
-        Assert-Equal $second.Summary.Workloads.outlook.Skipped 3
-        $verify = Invoke-SeedConsole -Mode Verify @args
-        Assert-Equal $verify.ExitCode 0
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        Assert-Equal (Get-FileHash -LiteralPath $e.Model.StatePath).Hash $journalHash
-        Assert-Equal (Get-FileHash -LiteralPath $r.Summary.Reports.Json).Hash $reportHash
-        Assert-True ($r.Summary.Reports.Json -cne $second.Summary.Reports.Json)
-        $stream = [IO.File]::Open($e.Model.StatePath+'.active.lock','OpenOrCreate','ReadWrite','None'); $stream.Dispose()
-    }
-    Test-Case 'Console real Teams and Storage use same global context and correct late-bound validators' {
-        $e = New-ConsoleLifecycle -Workload Teams -WithAssets
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 0
-        Assert-True ($r.Summary.ResourceLinkIndex.Count -ge 3)
-        Assert-True ($e.Model.CompletedTeam)
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ne 'GET' -and $_.Path -match '^/users' }).Count 0
-    }
     Test-Case 'Console missing or wrong confirmation never creates journal or submits writes even with NonInteractive' {
         $e = New-ConsoleLifecycle
         foreach ($target in @('', 'wrong/target')) {
@@ -394,24 +282,6 @@ try {
         Assert-True (-not $r.Summary.ContainsKey('Plan') -or @($r.Summary.Plan).Count -eq 0)
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
     }
-    Test-Case 'Console Direct Existing Preflight RunAll and Verify without initialization binding' {
-        $e = New-ConsoleDirectExistingLifecycle
-        $preflight = Invoke-SeedConsole -Mode Preflight -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth
-        Assert-ConsoleExit $preflight 0
-        Assert-Equal $preflight.Summary.Identity.Roles.Lead.Provenance 'DirectExistingReadOnly'
-        Assert-True (-not (Test-Path -LiteralPath (Join-Path $e.Directory 'fresh-private')))
-        Assert-True (-not (Test-Path -LiteralPath $e.Model.StatePath))
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        $run = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/$($e.Config.runId)"
-        Assert-ConsoleExit $run 0
-        Assert-Equal $run.Summary.Status 'Completed'
-        Assert-True (-not (Test-Path -LiteralPath $e.Config.personas.bindingPath))
-        Assert-True (-not (Test-Path -LiteralPath ($e.Config.personas.bindingPath + '.journal.json')))
-        $e.Model.Ledger.Clear()
-        $verify = Invoke-SeedConsole -Mode Verify -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth
-        Assert-ConsoleExit $verify 0
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-    }
     Test-Case 'Console unavailable mailbox stops before prepared build while preflight stays readonly without journal' {
         $e = New-ConsoleLifecycle
         $e.Model.Fault = 'Mailbox'
@@ -424,19 +294,6 @@ try {
         Assert-Equal $r.ExitCode 0
         Assert-True (-not (Test-Path -LiteralPath $e.Model.StatePath))
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-    }
-    Test-Case 'Console unknown or cross-workload partial stops are exit3 and never mixed Create Skip resume' {
-        $e = New-ConsoleLifecycle -WithAssets
-        $e.Model.Fault = 'Lost'
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-Equal $r.ExitCode 3
-        Assert-Equal $r.Summary.Status 'Unknown'
-        Assert-True ($r.Summary.Workloads.outlook.Unknown -gt 0)
-        $count = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $e.Model.Fault = ''
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-Equal $r.ExitCode 3
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $count
     }
     Test-Case 'Console Initialize requires explicit displayed fingerprint and target then renders persona counts without seed secret' {
         $personaScratch = $consoleScratch
@@ -464,34 +321,6 @@ try {
         Assert-True ((Get-Content -LiteralPath $r.Summary.Reports.Markdown -Raw) -match 'Created=2')
         Assert-Equal $r.Summary.ServiceStatus 'NotVerified'
         Assert-Equal $terminal.Terminal.Reads 4
-    }
-    Test-Case 'Console prepared transformed local asset uses selected source for readiness and prepared scenario for adapters' {
-        $e = New-ConsoleLifecycle -WithAssets
-        $s = Read-SeedConsoleJson $e.PackPath
-        $s.Remove('workbooks'); $s.assets[0].Remove('workbookId')
-        $s.assets[0].localPath='source notes.txt'; $s.assets[0].mediaType='text/plain'; $s.assets[0].destination.name='notes.txt'
-        $source = Join-Path $e.Directory 'source notes.txt'; [IO.File]::WriteAllText($source, 'Original source for deterministic preparation.')
-        $s.assets[0].sha256 = (Get-FileHash -LiteralPath $source).Hash.ToLowerInvariant()
-        $s | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $e.PackPath
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 0
-        $prepared = Read-SeedConsoleJson (Join-Path $r.Summary.Reports.Prepared 'scenario.json')
-        Assert-True ($prepared.assets[0].localPath -cne $s.assets[0].localPath)
-    }
-    Test-Case 'Console actual SharePoint site default explicit library and Lists appear in JSON Markdown and console' {
-        $e = New-ConsoleLifecycle -Workload Storage
-        $terminal = [SeedTestHost]::new()
-        $r = Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost $terminal -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 0
-        Assert-Equal $r.Summary.ResourceLinkIndex.Count 4
-        $json = Read-SeedConsoleJson $r.Summary.Reports.Json
-        $md = Get-Content -LiteralPath $r.Summary.Reports.Markdown -Raw
-        Assert-Equal $json.ResourceLinkIndex.Count 4
-        foreach ($link in $json.ResourceLinkIndex) {
-            Assert-True ($md.Contains($link.webUrl))
-            Assert-True (($terminal.Terminal.Lines -join "`n").Contains($link.webUrl))
-        }
-        Assert-True ($r.Summary.PresenterStatus -match 'RemoteAclNotProven')
     }
     Test-Case 'Console offline invalid input displays structured path code message remediation before completion' {
         $terminal = [SeedTestHost]::new()
@@ -576,28 +405,6 @@ try {
         Assert-ConsoleExit $r 3
         Assert-Equal $r.Summary.Status 'Unknown'
         Assert-True ($r.Summary.Workloads.outlook.Unknown -gt 0)
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-    }
-    Test-Case 'Console failure preserves actual already read-back SharePoint resource links in both summaries' {
-        $e=New-ConsoleLifecycle -Workload Storage; $e.Model.Fault='Fields'
-        $r=Invoke-SeedConsole -Mode RunAll -ConfigPath $e.ConfigPath -PackPath $e.PackPath -NonInteractive -ConsoleHost ([SeedTestHost]::new()) -AppOptions $e.Auth -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 3
-        Assert-Equal $r.Summary.ResourceLinkIndex.Count 4
-        $json=Read-SeedConsoleJson $r.Summary.Reports.Json
-        $md=Get-Content -LiteralPath $r.Summary.Reports.Markdown -Raw
-        Assert-Equal $json.ResourceLinkIndex.Count 4
-        foreach($link in $json.ResourceLinkIndex) { Assert-True ($md.Contains($link.webUrl)) }
-    }
-    Test-Case 'Console blocked Completed-run readback never reports historical receipts as newly Created' {
-        $e=New-ConsoleLifecycle
-        $args=@{ ConfigPath=$e.ConfigPath; PackPath=$e.PackPath; NonInteractive=$true; ConsoleHost=[SeedTestHost]::new(); AppOptions=$e.Auth }
-        $r=Invoke-SeedConsole -Mode RunAll @args -ConfirmTarget "$($e.Config.tenantId)/training01"
-        Assert-ConsoleExit $r 0
-        $e.Model.Ledger.Clear(); $e.Model.Fault='Author'
-        $r=Invoke-SeedConsole -Mode Import @args
-        Assert-ConsoleExit $r 2
-        Assert-Equal $r.Summary.Workloads.outlook.Created 0
-        Assert-True ($r.Summary.Workloads.outlook.Blocked -gt 0)
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
     }
     Test-Case 'Console missing production app credential environment is configuration Blocked before network' {

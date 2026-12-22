@@ -83,10 +83,11 @@ pwsh -NoProfile -File .\tests\powershell\Test-Unit.ps1 -Area All
 pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Integration.ps1
 ```
 
+unit（`*.Tests.ps1`）是快速、單一行為的案例；完整建立流程案例放 `Test-Integration.ps1` 或 `*.Integration.ps1`，不放 `*.Tests.ps1`。
 `Test-Unit.ps1 -Area Identity|Personas|Storage|Outlook|Teams|Console|All`
 與 `-CaseName <regex>` 是既有選取器。Integration 也接受 `-CaseName`；
 選到零個案例會失敗，不以空結果冒充通過。
-舊 delegated SDK-only 案例已退休，由 `AppOnly.Tests.ps1` 替代：六種連線 Mode 的
+退休的 delegated SDK-only 案例已刪除，由 `AppOnly.Tests.ps1` 替代：六種連線 Mode 的
 token 身分／固定 roles／額外 grants、相同 handle 續取、capability 前失敗零傳輸，
 以及實際 App transport 的底層 HTTP fixture（JPEG byte[]／image/jpeg／404／禁止 redirect）。
 Personas 保留整批確認、寫入、Unknown 不重試等模型回歸，另驗續取失敗不建立 journal。
@@ -95,9 +96,12 @@ Personas 保留整批確認、寫入、Unknown 不重試等模型回歸，另驗
 預設是 `tests\.scratch`，不是 OS temp。`finally` 只移除本次建立的 UUID 副本，
 不清除其他人的檔案、正式素材、未知 run 或 remote resources。
 
-Integration 不執行 area tests 當 proxy；只載入既有 fixture function definitions
-重用離線遠端模型，真正呼叫 `Invoke-SeedConsole`：
+`Test-Integration.ps1` 執行自身端到端案例及 `tests\powershell\*.Integration.ps1`，
+只從 `*.Tests.ps1` 載入既有 fixture function definitions，不執行 unit area cases。
+自身端到端案例與移入的 Console integration cases 呼叫 `Invoke-SeedConsole`；
+移入的 Storage／Teams／Outlook integration cases 直接呼叫各 workload adapter。
 
+自身端到端案例涵蓋：
 - 同一 App-only 管理模式→完整人物／照片／SKU diff＋雙確認→真正
   `Invoke-InitializePersonas`→持久化 `Provisioned/NotVerified` binding。
   密碼只在測試 process 記憶體核對，不能出現在檔案、摘要或錯誤。
@@ -110,17 +114,18 @@ Integration 不執行 area tests 當 proxy；只載入既有 fixture function de
 - 同一 config／binding／runId 的**第二次 RunAll**及 Verify 都重新讀回、零遠端寫入，
   journal／binding bytes 不變；新的摘要不是重寫舊報告。
 - 單獨四種 workload 使用各自的權限與 operations；欠席次、缺圖、碰撞、
-  缺 profile／drift、服務未佈建、Presenter 保護、無 exact approval、未知 Create／
+  缺 profile／drift、服務未佈建、Presenter 保護、未知 Create／
   已接受郵件 POST 但回應遺失都拒絕；部分／Unknown 保留且不續跑、不重送。
+  （無 exact approval 由 Console unit 案例驗證）
 - **Existing（1.1）**：N 位既有帳號→有界 GET-only 帳號解析（精確 UPN 存在就沿用；只有 404 才查 public 提示，唯一完整精確匹配是提議，其餘由本機一次選擇）→整批唯讀檢查（身分、manager、snapshot；不查目標角色）→共用 renderer
   的警告與 `原指定 → 實際帳號`、Before→After→`DemoAccountAcknowledged`＋雙確認→逐人 `PATCH` 四個欄位與 manager `$ref`
   並讀回→整批最終讀回→`ConfiguredExisting/NotVerified` binding→只改 `accountMappings` 的本機保存→另一個 app-only session 的
-  RunAll 只寫課程內容，人員欄位之外的寫入為 0，第二次 RunAll 與 Verify 零寫入。
+  RunAll 只寫課程內容，人員欄位之外的寫入為 0，第二次 Import 與 Verify 零寫入。
   同一組案例覆蓋：一位、四位與整個 sample pack 的選取；選取人數少於 scenario 作者時，
   在任何內容寫入前 `Seed.Binding.Missing`；實際欄位漂移或缺欄阻擋 RunAll 而不修復；
   fake `Provisioned` binding 或缺失／被換掉的完成 journal 證據在 Graph 請求前被拒絕。
   Existing 單元測試另證明：任一人 Block 時整批零寫入、目標或主管持有直接／eligible／群組／directory 角色不會 Block
-  也沒有任何目標角色或群組查詢（操作員缺有效角色仍被拒絕）、真實的主管問題與外部主管鏈循環仍被擋、
+  也沒有任何目標角色或群組查詢、真實的主管問題與外部主管鏈循環仍被擋、
   Presenter／操作員不可入選、確認前後資料變動使整批失效、
   寫入中漂移／未知／被忽略的效果停止且不重試也不產生 binding，以及 null／缺欄位的 snapshot 在警告前驗證。
   解析器案例證明：存在的 UPN 不查名稱；404 加唯一完整全名或 alias 才提議（可能是不同 UPN／網域）；
@@ -140,13 +145,14 @@ Integration 不執行 area tests 當 proxy；只載入既有 fixture function de
 
 ## 6. CI 與鎖定依賴
 
-`.github\workflows\test.yml` 僅在 Windows hosted runner：
+`.github\workflows\test.yml` 有兩個 `windows-latest` job：先跑 `unit`，再以
+`needs: unit` 執行 `integration`，兩者皆設定 `timeout-minutes: 60`。
 
-1. `uv venv`，以 `dev.lock`／`uv pip sync --require-hashes` 從官方
-   `https://pypi.org/simple/` 還原 runtime＋pytest。
-2. 解析所有 engine／tests／root PowerShell entry（需要 7.5+），Python compileall。
-3. Python unit、PowerShell All、完整 offline integration。
-4. 真正 CLI Validate fixture＋personas-only 成功；正式 rich／minimal 與 company-24
+1. `unit`：`uv venv` 並以 `dev.lock`／`uv pip sync --require-hashes` 從官方
+   `https://pypi.org/simple/` 還原 runtime＋pytest；解析所有 engine／tests／root PowerShell entry（需要 7.5+）、Python compileall、
+   執行 Python unit 與 `Test-Unit.ps1 -Area All`。
+2. `integration`：準備相同環境、執行 `Test-Integration.ps1`；
+   真正 CLI Validate fixture＋personas-only 成功；正式 rich／minimal 與 company-24
    也必須成功，另外只驗證 Existing 的配對（`sample-rich`／`sample-minimal`＋`m365-sample`、
    `existing-minimal`＋`existing-template`）。負向 unit tests 另外確保缺圖、不安全路徑／錯誤雜湊仍會停止。
 
