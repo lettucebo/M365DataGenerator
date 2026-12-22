@@ -65,12 +65,12 @@ config 內 packPath／bindingPath 相對於 config 所在目錄；CLI 的 `-Pack
 
 ## 2. 本機 prerequisites 與依賴
 
-Windows、PowerShell **7.5+**（使用 `-DateKind String`）、Python 3.11+、uv。既有鎖檔與 `requirements.psd1` 是依賴依據；不要為教材另裝AI／影像服務。
+Windows、PowerShell **7.5+**（使用 `-DateKind String`）、Python 3.15+、uv。既有鎖檔與 `requirements.psd1` 是依賴依據；不要為教材另裝AI／影像服務。
 
-全新本機環境才需要：
+全新本機環境才需要（舊版 `.venv` 加 `--clear` 重建）：
 
 ```powershell
-uv venv .venv
+uv venv --python 3.15 .venv
 uv pip sync --python .\.venv\Scripts\python.exe requirements.lock --require-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/
 ```
 

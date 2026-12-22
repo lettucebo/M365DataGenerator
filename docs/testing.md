@@ -4,7 +4,7 @@
 
 company-24 已附 24 張 SFHQ Part 2 CC0 合成肖像及逐圖證據；正式 Persona、rich 與 minimal 可做完整離線驗證。Existing 的公開 pack（`personas\m365-sample`、`personas\existing-template`）與配對範例（`examples\sample-rich`、`examples\sample-minimal`、`examples\existing-minimal`）同樣只做離線驗證；Existing 的帳號檢查／設定流程目前只有離線模型測試，**沒有任何真實人員被檢查或更新**。這不等於 tenant／Presenter UI 通過。缺素材與錯誤來源仍必須 fail-closed，不能補測試圖或略過驗證。
 
-執行目錄為專案根目錄；使用既有`.venv`及uv。這些offline命令不讀私人config、不登入、不連Graph、不寄信、不修改tenant。沒有必要就不安裝／restore依賴。
+執行目錄為專案根目錄；使用既有 Python 3.15 `.venv`（建置見 root README）及uv。這些offline命令不讀私人config、不登入、不連Graph、不寄信、不修改tenant。沒有必要就不安裝／restore依賴。
 
 ## 1. 真正可成功的離線smoke（僅測試fixture）
 
@@ -157,12 +157,11 @@ Workflow 已交付但本機不代表 hosted CI 實跑；不能把 YAML 建立當
 無 manifest 變更或缺依賴就不安裝。首次建置／更新命令見 root README。
 
 `pyproject.toml` 的 **optional development group `live`** 才包含 Playwright，
-`dev.lock` 不含瀏覽器／live dependencies。`live.lock` 已用以下命令透過核准的
-工作站 registry 成功解析（exit 0）；沒有改官方 fallback、安裝套件或 browser binaries。
+`dev.lock` 不含瀏覽器／live dependencies。以下命令用來更新 `live.lock`（目前的 lock 檔仍是以 Python 3.11 解析）。
 如需另經核准的實際驗證，可在獨立環境安裝：
 
 ```powershell
-uv pip compile --group live --python-version 3.11 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\live.lock
+uv pip compile --group live --python-version 3.15 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\live.lock
 # 上一步成功並審核 lock 後，另建本機專用 .venv-live；不改目前 dev 環境
 uv venv .venv-live
 uv pip sync --python .\.venv-live\Scripts\python.exe --require-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ .\live.lock

@@ -1,7 +1,7 @@
 [project]
 name = "m365-data-generator"
 version = "1.0.0"
-requires-python = ">=3.11"
+requires-python = ">=3.15"
 dependencies = [
   "jsonschema>=4.23,<5",
   "openpyxl>=3.1.5,<4",
