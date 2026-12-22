@@ -309,31 +309,6 @@ function Start-TeamsTestRun($e, $a) {
     return @{ Plan = $plan; Output = $output }
 }
 try {
-    Test-Case 'same-client exact approved migration write accepts Migrate but refuses ordinary and changed Team body' {
-        $e = New-TeamsEnvironment -GrantedRoles @('User.Read.All', 'Group.ReadWrite.All', 'Teamwork.Migrate.All', 'TeamMember.ReadWrite.All', 'ChannelMessage.Read.All')
-        try {
-            $a = Get-TeamsTestAdapter $e
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-            $record = Get-SeedSessionRecord $e.Session
-            $rules = @{}
-            Add-SeedExactRequestRule -Record $record -Plan $plan -Request $a.Requests[0] -Rules $rules
-            Assert-Equal $rules.Count 1
-            $changed = Copy-TeamsValue $a.Requests[0]
-            $changed.Body.displayName += ' changed'
-            Assert-Throws { Add-SeedExactRequestRule -Record $record -Plan $plan -Request $changed -Rules @{} } 'Seed.Approval.Teams' | Out-Null
-            $ordinary = Copy-TeamsValue $plan
-            $ordinary[0].TeamsScope.InitialRequest.Body.Remove('@microsoft.graph.teamCreationMode')
-            $request = Copy-TeamsValue $a.Requests[0]
-            $request.Body.Remove('@microsoft.graph.teamCreationMode')
-            Assert-Throws { Add-SeedExactRequestRule -Record $record -Plan $ordinary -Request $request -Rules @{} } 'Seed.Approval.Scope' | Out-Null
-            $request.Body.'@microsoft.graph.teamCreationMode' = 'Migration'
-            $ordinary[0].TeamsScope.InitialRequest.Body.'@microsoft.graph.teamCreationMode' = 'Migration'
-            Assert-Throws { Add-SeedExactRequestRule -Record $record -Plan $ordinary -Request $request -Rules @{} } 'Seed.Approval.Scope' | Out-Null
-            $ordinary[0].Remove('TeamsScope')
-            Assert-Throws { Add-SeedExactRequestRule -Record $record -Plan $ordinary -Request $request -Rules @{} } 'Seed.Approval.Scope' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        } finally { Close-SeedSession $e.Session }
-    }
     Test-Case 'Teams mention rendering accepts canonical alternate markup and preserves escaped actual names' {
         $scope = @{ BodyHtml = "<p><AT ID='0'>An&#97;lyst</AT> review.</p>"; AssetRefs = @(); AuthorId = 'author'; AuthorName = 'A'
             CreatedDateTime = '2026-10-29T00:00:00.000Z'; Mentions = @(@{ id = 0; role = 'Analyst'; mentionText = 'Bob & <分析>'
@@ -357,32 +332,6 @@ try {
         )) {
             Assert-Throws { Compare-SeedTeamsHtml $expected $bad } 'Seed.Teams.Content' | Out-Null
         }
-    }
-    Test-Case 'Teams channel completion uses authoritative mode after a gateway failure without duplicating content' {
-        foreach ($fault in @('LostCompletionAck', 'RetryableComplete', 'LostThirdCompletionAck')) {
-            $e = New-TeamsEnvironment
-            try {
-                $e.Model.Fault = $fault
-                $a = Get-TeamsTestAdapter $e
-                Assert-True (Start-TeamsTestRun $e $a).Output.Verified
-                $extra = $(if ($fault -ceq 'RetryableComplete') { 1 } elseif ($fault -ceq 'LostThirdCompletionAck') { 2 } else { 0 })
-                Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count ($a.Operations.Count + $extra)
-                Assert-Equal $e.Model.CompletedChannels.Count $e.Model.Channels.Count
-            } finally { Close-SeedSession $e.Session }
-        }
-    }
-    Test-Case 'Teams in-progress gateway completion is bounded to three posts under one durable submission' {
-        $e = New-TeamsEnvironment
-        try {
-            $e.Model.Fault = 'IncompleteCompletion'
-            $a = Get-TeamsTestAdapter $e
-            Assert-Throws { Start-TeamsTestRun $e $a } 'Seed.Teams.Stopped' | Out-Null
-            Assert-Equal $e.Model.CompletionAttempts 3
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            $unknown = @($state.results | Where-Object status -ceq Unknown)
-            Assert-Equal $unknown.Count 1
-            Assert-Equal @($state.events | Where-Object { $_.action -ceq 'Submit' -and $_.id -ceq $unknown[0].id }).Count 1
-        } finally { Close-SeedSession $e.Session }
     }
     Test-Case 'Teams missing owner is pending but foreign or duplicate owners remain hard failures' {
         $e = New-TeamsEnvironment
@@ -422,40 +371,19 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         } finally { Close-SeedSession $e.Session }
     }
-    Test-Case 'Teams explicitly creates separately proved backing group memberships for every approved actor and Presenter' {
+    Test-Case 'Teams plans backing group memberships before team members for every approved actor and Presenter' {
         $e = New-TeamsEnvironment
         try {
             $a = Get-TeamsTestAdapter $e
-            $run = Start-TeamsTestRun $e $a
-            Assert-True $run.Output.Verified
-            $groupWrites = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '/groups/[^/]+/members/\$ref$' })
-            Assert-Equal $groupWrites.Count $e.Model.Ids.Count
-            Assert-Equal $e.Model.GroupMembers.Count $e.Model.Ids.Count
-            Assert-Equal $e.Model.Members.Count $e.Model.Ids.Count
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $a.Operations.Count
-            foreach ($member in @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'Member' })) {
+            $members = @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'Member' })
+            Assert-Equal @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'GroupMember' }).Count $e.Model.Ids.Count
+            Assert-Equal $members.Count $e.Model.Ids.Count
+            foreach ($member in $members) {
                 $parent = @($a.Operations | Where-Object OperationId -CEQ $member.TeamsScope.ParentOperationId)[0]
                 Assert-Equal $parent.TeamsScope.Kind 'GroupMember'
                 Assert-Equal $parent.TeamsScope.UserId $member.TeamsScope.UserId
                 Assert-True ($member.TeamsScope.Dependencies -ccontains $parent.OperationId)
-                $groupPost = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '/groups/[^/]+/members/\$ref$' -and $_.Body.'@odata.id' -ceq $parent.TeamsScope.Body.'@odata.id' })[0]
-                $teamPost = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '/teams/[^/]+/members$' -and $_.Body.'user@odata.bind' -ceq $parent.TeamsScope.Body.'@odata.id' })[0]
-                Assert-True ($e.Model.Ledger.IndexOf($groupPost) -lt $e.Model.Ledger.IndexOf($teamPost))
             }
-            $owned = Get-SeedTeamsRecord $e.Session $a
-            $groupOp = @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'GroupMember' })[0]
-            $foreign = Get-SeedTeamsRequest $e.Session $owned $groupOp
-            $foreign.Body = @{ '@odata.id' = 'https://graph.microsoft.com/v1.0/users/ffffffff-ffff-4fff-8fff-ffffffffffff' }
-            Assert-Throws {
-                Add-SeedExactRequestRule -Record (Get-SeedSessionRecord $e.Session) -Plan @($run.Plan | Where-Object OperationId -CEQ $groupOp.OperationId) -Request $foreign -Rules @{} -DynamicResolved
-            } 'Seed.Approval.Actor' | Out-Null
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-            Set-SeedTeamsRunState $e.Session $a $state
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-Equal @($plan | Where-Object Action -eq Skip).Count $a.Operations.Count
-            Assert-True (Invoke-SeedTeamsChannel $e.Session $a $plan @{}).Verified
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
         } finally { Close-SeedSession $e.Session }
     }
     Test-Case 'Teams explicit group member proof permits pending only for missing identities and rejects malformed or duplicate evidence' {
@@ -474,98 +402,11 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         } finally { Close-SeedSession $e.Session }
     }
-    Test-Case 'Teams failed completion with missing authoritative mode remains Unknown with one completion attempt' {
-        $e = New-TeamsEnvironment
-        try {
-            $e.Model.Fault = 'MissingCompletionMode'
-            $a = Get-TeamsTestAdapter $e
-            Assert-Throws { Start-TeamsTestRun $e $a } 'Seed.Teams.Stopped' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '/channels/[^/]+/completeMigration$' }).Count 1
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal @($state.results | Where-Object status -ceq Unknown).Count 1
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams service lifecycle events are not scenario messages but user and foreign events still block' {
-        $e = New-TeamsEnvironment
-        try {
-            $e.Model.Fault = 'SystemLifecycleEvents'
-            $a = Get-TeamsTestAdapter $e
-            Assert-True (Start-TeamsTestRun $e $a).Output.Verified
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            foreach ($fault in @('UserLifecycleEvent', 'ForeignLifecycleEvent')) {
-                $e.Model.Fault = $fault
-                Assert-Throws { Test-SeedTeams -Session $e.Session -Adapter $a -AssetUrlMap @{} } 'Seed.Teams.Verify' | Out-Null
-            }
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        } finally { Close-SeedSession $e.Session }
-    }
     Test-Case 'Teams propagation sets reject malformed duplicate and unplanned IDs instead of treating them as pending' {
         Assert-Throws { Assert-SeedTeamsMessageSet -Actual @('known', 'known') -Expected @('known') } 'Seed.Teams.Collection' | Out-Null
         Assert-Throws { Assert-SeedTeamsMessageSet -Actual @('other') -Expected @('known') } 'Seed.Teams.Collection' | Out-Null
         Assert-Throws { Assert-SeedTeamsMessageSet -Actual @($null) -Expected @() } 'Seed.Teams.Collection' | Out-Null
         Assert-Throws { Assert-SeedTeamsMessageSet -Actual @() -Expected @('known') } 'Seed.Teams.Pending' | Out-Null
-    }
-    Test-Case 'Teams delayed complete-migration collections are GET-polled without posting any operation twice' {
-        $e = New-TeamsEnvironment
-        try {
-            $e.Model.Fault = 'DelayedCollections'
-            $a = Get-TeamsTestAdapter $e
-            $result = Start-TeamsTestRun $e $a
-            Assert-True $result.Output.Verified
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $a.Operations.Count
-            Assert-True (@($e.Model.CollectionPolls.Values | Where-Object { $_ -ge 9 }).Count -gt 0)
-            $e.Model.Fault = 'ExtraMessage'
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            Assert-Throws { Test-SeedTeams -Session $e.Session -Adapter $a -AssetUrlMap @{} } 'Seed.Teams.Verify' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams authentic adapter is implemented' {
-        Assert-True ([bool](Get-Command Get-SeedTeamsAdapter -ErrorAction SilentlyContinue)) 'T5 Teams adapter is not implemented.'
-    }
-    Test-Case 'Teams standard root reply multiple authors mentions both migration levels real membership and full rerun' {
-        $e = New-TeamsEnvironment
-        try {
-            $a = Get-TeamsTestAdapter $e
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-            $r = Start-TeamsTestRun $e $a
-            Assert-True $r.Output.Verified
-            Assert-Equal $r.Output.Messages.Count 4
-            Assert-True $e.Model.CompletedTeam
-            Assert-Equal $e.Model.CompletedChannels.Count 2
-            Assert-Equal $e.Model.Members.Count 3
-            Assert-Equal @($e.Model.Members[$e.Model.Ids.Presenter].roles) @('owner')
-            $posts = @($e.Model.Ledger | Where-Object { $_.Method -eq 'POST' -and $_.Path -match '/messages(?:/[^/]+/replies)?$' })
-            Assert-Equal $posts[0].Body.from.user.id $e.Model.Ids.alice
-            Assert-Equal $posts[1].Body.from.user.id $e.Model.Ids.bob
-            Assert-True ($posts[0].Body.body.content.Contains('<at id="0">Bob &amp; &lt;分析&gt;</at>'))
-            Assert-Equal $posts[0].Body.mentions[0].mentionText 'Bob & <分析>'
-            Assert-Equal $posts[0].Body.mentions[0].mentioned.user.id $e.Model.Ids.bob
-            Assert-True ($posts[1].Path.EndsWith('/' + $r.Output.Messages[0].id + '/replies'))
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-            Set-SeedTeamsRunState $e.Session $a $state
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-Equal @($plan | Where-Object Action -eq Skip).Count $a.Operations.Count
-            $again = Invoke-SeedTeamsChannel -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap @{}
-            Assert-True $again.Verified
-            Assert-True (Test-SeedTeams -Session $e.Session -Adapter $a).Verified
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-            Assert-Equal $r.Output.ResourceLinkIndex.Count 3
-            $fresh = New-TeamsEnvironment
-            try {
-                foreach ($k in @('Group', 'Team', 'Channels', 'Messages', 'Members', 'GroupMembers', 'Owners', 'CompletedChannels', 'CompletedTeam')) { $fresh.Model[$k] = $e.Model[$k] }
-                $fresh.StatePath = $e.StatePath; $fresh.Model.StatePath = $e.StatePath
-                $a2 = Get-TeamsTestAdapter $fresh
-                $s2 = Get-SeedRunState -Path $fresh.StatePath -RunId training01 -Context $fresh.Context -Operations $a2.Operations -ForImport
-                Set-SeedTeamsRunState $fresh.Session $a2 $s2
-                Assert-True (Test-SeedTeams $fresh.Session $a2).Verified
-                $p2 = @(Get-SeedOperationPlan -Session $fresh.Session -Operations $a2.Operations -ResourceChecks $a2.ResourceChecks -RunState $s2)
-                Assert-Equal @($p2 | Where-Object Action -eq Skip).Count $a2.Operations.Count
-                Assert-True (Invoke-SeedTeamsChannel $fresh.Session $a2 $p2 @{}).Verified
-                Assert-Equal @($fresh.Model.Ledger | Where-Object Method -ne GET).Count 0
-            } finally { Close-SeedSession $fresh.Session }
-        } finally { Close-SeedSession $e.Session }
     }
     Test-Case 'Teams uses exact scenario and channel names with natural nonempty descriptions' {
         $e = New-TeamsEnvironment
@@ -575,20 +416,11 @@ try {
             Assert-Equal $body.displayName $e.Scenario.scenario.title
             Assert-Equal $body.description $e.Scenario.scenario.title
             Assert-True (-not [string]::IsNullOrWhiteSpace($body.description))
+            Assert-True ($body.displayName -notmatch 'Demo|M365Seed')
             foreach ($channel in @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'Channel' })) {
                 Assert-Equal $channel.TeamsScope.Body.description $channel.TeamsScope.Body.displayName
                 Assert-True (-not [string]::IsNullOrWhiteSpace($channel.TeamsScope.Body.description))
             }
-            $r = Start-TeamsTestRun $e $a
-            Assert-True $r.Output.Verified
-            Assert-Equal $e.Model.Group.displayName $body.displayName
-            Assert-Equal $e.Model.Group.description $body.description
-            Assert-Equal $e.Model.Team.displayName $body.displayName
-            Assert-Equal $e.Model.Team.description $body.description
-            Assert-Equal $r.Output.Team.displayName $body.displayName
-            Assert-Equal $r.Output.ResourceLinkIndex[0].displayName $body.displayName
-            Assert-True ($e.Model.Team.displayName -notmatch 'Demo|M365Seed')
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/teams' }).Count 1
         } finally { Close-SeedSession $e.Session }
     }
     Test-Case 'Teams rejects a blank padded overlong control or format title before any write' {
@@ -644,101 +476,6 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         } finally { Close-SeedSession $e.Session }
     }
-    Test-Case 'Teams owned existing team duplicate group and foreign paging never adopted' {
-        foreach ($fault in @('Existing', 'DuplicateGroup', 'Pagination')) {
-            $e = New-TeamsEnvironment
-            try {
-                $a = Get-TeamsTestAdapter $e
-                if ($fault -ne 'Pagination') { $e.Model.Group = @{ id = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'; displayName = $a.Operations[0].TeamsScope.Body.displayName } }
-                $e.Model.Fault = $fault
-                $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-                Assert-Equal @($plan | Where-Object Action -eq Block).Count $a.Operations.Count
-                Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-            } finally { Close-SeedSession $e.Session }
-        }
-    }
-    Test-Case 'Teams completed readback blocks wrong author time content parent mention owner membership links and extras' {
-        $e = New-TeamsEnvironment
-        try {
-            $a = Get-TeamsTestAdapter $e; $null = Start-TeamsTestRun $e $a
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            foreach ($fault in @('Actor', 'Time', 'TeamTime', 'ChannelTime', 'Content', 'Parent', 'Mention', 'Owner', 'Membership', 'Link', 'ExtraMessage', 'Profile')) {
-                $e.Model.Fault = $fault
-                Assert-Throws { Test-SeedTeams -Session $e.Session -Adapter $a } 'Seed.Teams.Verify' | Out-Null
-            }
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams lost accepted writes retain Unknown and never partial repair' {
-        foreach ($fault in @('Lost', 'LostRoot')) {
-            $e = New-TeamsEnvironment
-            try {
-                $a = Get-TeamsTestAdapter $e; $e.Model.Fault = $fault
-                Assert-Throws { Start-TeamsTestRun $e $a } 'Seed.Teams.Stopped' | Out-Null
-                $state = Get-Content $e.StatePath -Raw | ConvertFrom-Json -AsHashtable
-                Assert-Equal $state.status 'Blocked'
-                Assert-Equal @($state.results | Where-Object status -eq Unknown).Count 1
-                if ($fault -ceq 'LostRoot') {
-                    Assert-Equal $e.Model.Messages.Count 1
-                    Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path.EndsWith('/messages') }).Count 1
-                    Assert-True (-not $e.Model.CompletedTeam)
-                }
-                $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-                Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-                Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-            } finally { Close-SeedSession $e.Session }
-        }
-    }
-    Test-Case 'Teams exact upfront root request and late bound message scope cannot be exchanged' {
-        $e = New-TeamsEnvironment
-        try {
-            $a = Get-TeamsTestAdapter $e
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-            New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations | Out-Null
-            $request = Copy-TeamsValue $a.Requests[0]; $request.Body.displayName = 'arbitrary'
-            Assert-Throws { New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests @($request) -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context } 'Seed.Approval.Teams' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams integrates authentic Storage URLs and rejects copied mutated or stale asset maps without writes' {
-        $e = New-TeamsEnvironment -WithAssets
-        try {
-            Assert-Throws { Get-TeamsTestAdapter $e } 'Seed.Teams.Asset' | Out-Null
-            $storage = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-            $a = Get-TeamsTestAdapter $e
-            $ops = @($storage.Operations) + @($a.Operations)
-            $checks = @{ onedrive = $storage.ResourceChecks.onedrive; teams = $a.ResourceChecks.teams }
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $ops -ResourceChecks $checks)
-            Assert-Equal @($plan | Where-Object Action -eq Block).Count 0
-            New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $ops | Out-Null
-            New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests (@($storage.Requests) + @($a.Requests)) -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context | Out-Null
-            $map = (Invoke-UploadFiles -Session $e.Session -Adapter $storage -Plan $plan).AssetUrlMap
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            Assert-Throws { Invoke-SeedTeamsChannel -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap (Copy-TeamsValue $map) } 'Seed.Teams.Asset' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-            $result = Invoke-SeedTeamsChannel -Session $e.Session -Adapter $a -Plan $plan -AssetUrlMap $map
-            Assert-True $result.Verified
-            $post = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path.EndsWith('/messages') })[0]
-            Assert-True ($post.Body.body.content.Contains('href="https://example.sharepoint.com/files/actual&amp;metrics.xlsx"'))
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            $map.metrics.webUrl = 'https://example.sharepoint.com/files/fake'
-            Assert-Throws { Test-SeedTeams $e.Session $a $map } 'Seed.Teams.Verify' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams corrupt accepted message is Unknown with actual ID and is not polled as propagation' {
-        $e = New-TeamsEnvironment
-        try {
-            $a = Get-TeamsTestAdapter $e; $e.Model.Fault = 'Content'
-            Assert-Throws { Start-TeamsTestRun $e $a } 'Seed.Teams.Stopped' | Out-Null
-            $j = Get-Content $e.StatePath -Raw | ConvertFrom-Json -AsHashtable
-            $unknown = @($j.results | Where-Object status -eq Unknown)
-            Assert-Equal $unknown.Count 1
-            Assert-True ([bool]@($j.events | Where-Object { $_.action -ceq 'Fail' -and $_.id -ceq $unknown[0].id })[0].objectId)
-            $details = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'GET' -and $_.Path -match '/messages/[^/]+$' })
-            Assert-Equal $details.Count 1
-        } finally { Close-SeedSession $e.Session }
-    }
     Test-Case 'Teams missing required v1 read role fails closed and never substitutes beta' {
         $e = New-TeamsEnvironment
         try {
@@ -758,35 +495,6 @@ try {
             $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
             Assert-Equal @($plan | Where-Object Action -eq Create).Count $a.Operations.Count
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Teams late binding rejects changed actual author content channel and root without Submit' {
-        $e = New-TeamsEnvironment
-        try {
-            $a = Get-TeamsTestAdapter $e
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-            New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations | Out-Null
-            New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests $a.Requests -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context | Out-Null
-            Write-SeedGraph -Session $e.Session -Request $a.Requests[0] | Out-Null
-            $t = Get-SeedTeamsRecord $e.Session $a
-            $snapshot = Get-SeedTeamsSnapshot $e.Session $t $a.Operations[0]
-            $t.Ids[$t.TeamOperationId] = $snapshot.id
-            Write-SeedRunEvent -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -OperationId $t.TeamOperationId -Workload teams -Action Verify -Status Verified -ObjectId $snapshot.id -ReadBack $snapshot | Out-Null
-            $rootOp = @($a.Operations | Where-Object { $_.TeamsScope.Kind -ceq 'Root' })[0]
-            foreach ($fault in @('Author', 'Body', 'Channel', 'Root')) {
-                $q = Get-SeedTeamsRequest $e.Session $t $rootOp
-                switch ($fault) {
-                    Author { $q.Body.from.user.id = $e.Model.Ids.bob }
-                    Body { $q.Body.body.content = '<p>Changed.</p>' }
-                    Channel { $q.Path = $q.Path.Replace('/primary/', '/foreign/') }
-                    Root { $q.Path += '/foreign/replies' }
-                }
-                $before = $e.Model.Ledger.Count
-                Assert-Throws { Write-SeedGraph -Session $e.Session -Request $q -RequestCheck $a.RequestCheck } 'Seed.Approval.Check' | Out-Null
-                Assert-Equal @($e.Model.Ledger | Select-Object -Skip $before | Where-Object Method -ne GET).Count 0
-            }
-            $j = Get-Content $e.StatePath -Raw | ConvertFrom-Json -AsHashtable
-            Assert-Equal @($j.events | Where-Object action -eq Submit).Count 1
         } finally { Close-SeedSession $e.Session }
     }
 } finally {

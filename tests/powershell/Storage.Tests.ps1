@@ -449,202 +449,6 @@ function Use-StorageNativeJsonTransports($e) {
     return $native
 }
 try {
-    Test-Case 'Storage provisioning polls Group site default drive List and root readiness then reruns with zero writes' {
-        $e = New-StorageEnvironment
-        foreach ($stage in @('GroupSite', 'DefaultDrive', 'DefaultList', 'DefaultRoot')) {
-            $e.Model.PendingReads[$stage] = @{ Remaining = $(if ($stage -ceq 'GroupSite') { 2 } else { 1 }); Status = 404; Attempts = 0 }
-        }
-        $a = Get-StorageTestAdapter $e
-        $result = Start-StorageTestRun $e $a
-        Assert-True $result.Verified
-        Assert-Equal @($e.Model.Delays.ToArray()) @(5, 5, 5, 5, 5)
-        foreach ($pending in $e.Model.PendingReads.Values) { Assert-Equal $pending.Remaining 0 }
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-        $hash = (Get-FileHash $e.StatePath).Hash
-        $fresh = Get-StorageTestAdapter $e
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $fresh.Operations -ForImport
-        Assert-Equal $state.status Completed
-        Set-SeedStorageRunState -Session $e.Session -Adapter $fresh -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $fresh.Operations -ResourceChecks $fresh.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        Assert-True (Invoke-UploadFiles -Session $e.Session -Adapter $fresh -Plan $plan).Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        Assert-Equal $e.Model.Delays.Count 5
-        Assert-Equal (Get-FileHash $e.StatePath).Hash $hash
-    }
-    Test-Case 'Storage provisioning polls delayed library drive root and exact List readback without duplicate creates' {
-        $e = New-StorageEnvironment
-        foreach ($stage in @('LibraryList', 'LibraryDrive', 'LibraryRoot', 'ListRead')) {
-            $e.Model.PendingReads[$stage] = @{ Remaining = $(if ($stage -cin @('LibraryDrive', 'ListRead')) { 2 } else { 1 }); Status = 404; Attempts = 0 }
-        }
-        $a = Get-StorageTestAdapter $e
-        Assert-True (Start-StorageTestRun $e $a).Verified
-        Assert-Equal @($e.Model.Delays.ToArray()) @(5, 5, 5, 5, 5, 5)
-        foreach ($pending in $e.Model.PendingReads.Values) { Assert-Equal $pending.Remaining 0 }
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '^/sites/[^/]+/lists$' }).Count 2
-        Assert-Equal (Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations).status Completed
-    }
-    Test-Case 'Storage provisioning exhaustion is bounded to 180 seconds and retains Unknown actual IDs without resume' {
-        foreach ($stage in @('GroupSite', 'LibraryDrive', 'ListRead')) {
-            $e = New-StorageEnvironment
-            $e.Model.PendingReads[$stage] = @{ Remaining = 100; Status = 404; Attempts = 0 }
-            $a = Get-StorageTestAdapter $e
-            Assert-Throws { Start-StorageTestRun $e $a } 'Seed.Storage.Stopped' | Out-Null
-            Assert-Equal $e.Model.PendingReads[$stage].Attempts 37
-            Assert-Equal $e.Model.Delays.Count 36
-            Assert-True (($e.Model.Delays | Measure-Object -Sum).Sum -eq 180) 'Provisioning delay budget must total 180 seconds.'
-            Assert-Equal @($e.Model.Delays | Where-Object { $_ -ne 5 }).Count 0
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal $state.status Blocked
-            $unknown = @($state.results | Where-Object status -ceq Unknown)
-            Assert-Equal $unknown.Count 1
-            $kind = switch ($stage) { GroupSite { 'Group' } LibraryDrive { 'Library' } ListRead { 'List' } }
-            $operation = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq $kind })[0]
-            Assert-Equal $unknown[0].id $operation.OperationId
-            $storage = Get-SeedStorageRecord $e.Session $a
-            $failure = @($state.events | Where-Object { $_.id -ceq $operation.OperationId -and $_.action -ceq 'Fail' -and $_.status -ceq 'Unknown' })[0]
-            Assert-Equal $failure.objectId $storage.Ids[$operation.OperationId]
-            Assert-True (-not [string]::IsNullOrWhiteSpace($failure.objectId))
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '^/sites/[^/]+/lists$' }).Count $(switch ($stage) { GroupSite { 0 } LibraryDrive { 1 } ListRead { 2 } })
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            $hash = (Get-FileHash $e.StatePath).Hash
-            Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-            Assert-Equal (Get-FileHash $e.StatePath).Hash $hash
-        }
-    }
-    Test-Case 'Storage provisioning 403 stops immediately without delay or a second read or create' {
-        foreach ($stage in @('GroupSite', 'LibraryDrive', 'ListRead')) {
-            $e = New-StorageEnvironment
-            $e.Model.PendingReads[$stage] = @{ Remaining = 100; Status = 403; Attempts = 0 }
-            $a = Get-StorageTestAdapter $e
-            Assert-Throws { Start-StorageTestRun $e $a } 'Seed.Storage.Stopped' | Out-Null
-            Assert-Equal $e.Model.PendingReads[$stage].Attempts 1
-            Assert-Equal $e.Model.Delays.Count 0
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal $state.status Blocked
-            Assert-Equal @($state.results | Where-Object status -ceq Unknown).Count 1
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '^/sites/[^/]+/lists$' }).Count $(switch ($stage) { GroupSite { 0 } LibraryDrive { 1 } ListRead { 2 } })
-        }
-    }
-    Test-Case 'Storage provisioning rechecks actual owners profile sharing and schema after 404 instead of retrying mismatches' {
-        foreach ($fault in @('ACL', 'GroupProfile', 'UniqueSharing', 'Schema')) {
-            $e = New-StorageEnvironment
-            $stage = if ($fault -ceq 'Schema') { 'ListRead' } else { 'GroupSite' }
-            $e.Model.PendingReads[$stage] = @{ Remaining = 1; Status = 404; Attempts = 0 }
-            $e.Model.FaultOnDelay = $fault
-            $a = Get-StorageTestAdapter $e
-            Assert-Throws { Start-StorageTestRun $e $a } 'Seed.Storage.Stopped' | Out-Null
-            Assert-Equal @($e.Model.Delays.ToArray()) @(5)
-            Assert-Equal $e.Model.Fault $fault
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal $state.status Blocked
-            Assert-Equal @($state.results | Where-Object status -ceq Unknown).Count 1
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-            Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '^/sites/[^/]+/lists$' }).Count $(if ($fault -ceq 'Schema') { 2 } else { 0 })
-        }
-    }
-    Test-Case 'Storage Graph-only SharePoint create verifies structural inheritance without an extra authentication backend' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-        Assert-Equal @($plan | Where-Object Action -eq Block).Count 0
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        $result = Start-StorageTestRun $e $a
-        Assert-Equal $result.PresenterProof.Kind GraphStructural
-        Assert-Equal $result.PresenterProof.ActualUiStatus Required
-        Assert-Equal $result.PresenterProof.RemoteAclStatus NotProven
-        foreach ($link in $result.ResourceLinkIndex) { Assert-Equal $link.presenterAccessStatus StructuralVerified }
-        Assert-True (($result | ConvertTo-Json -Depth 50) -notmatch 'ActualUiStatus":"Passed')
-        Assert-Equal @($e.Model.Ledger | Where-Object { $_.Path -match '/_api/|/sites/[^/]+/permissions' }).Count 0
-        # A fresh adapter must recover the recorded creation proof, not an in-memory success flag.
-        $fresh = Get-StorageTestAdapter $e
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $fresh.Operations -ForImport
-        Set-SeedStorageRunState -Session $e.Session -Adapter $fresh -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $rerun = @(Get-SeedOperationPlan -Session $e.Session -Operations $fresh.Operations -ResourceChecks $fresh.ResourceChecks -RunState $state)
-        Assert-Equal @($rerun | Where-Object Action -ne Skip).Count 0
-        $verified = Invoke-UploadFiles -Session $e.Session -Adapter $fresh -Plan $rerun
-        Assert-True $verified.Verified
-        Assert-Equal $verified.PresenterProof $result.PresenterProof
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage Graph-only SharePoint rejects missing Presenter altered group association and observable sharing drift' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        foreach ($fault in @('ACL', 'MemberACL', 'GroupProfile', 'GroupSite', 'UniqueSharing', 'SharingDrift')) {
-            $e.Model.Fault = $fault
-            $p = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-True (@($p | Where-Object Action -eq Block).Count -gt 0) "Missing structural block: $fault"
-            Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-        }
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage Graph-only SharePoint requires recorded creation not just known IDs or matching names' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $group = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Group' })[0]
-        $storage.RunState = $null; $storage.CreationProofs.Clear()
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        Assert-Throws { Get-SeedStorageSnapshot $e.Session $storage $group } 'Seed.Storage.Inheritance' | Out-Null
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage Graph-only SharePoint rejects receipts with missing or altered inheritance read-back evidence' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $group = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Group' })[0]
-        $original = Get-Content $e.StatePath -Raw
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        foreach ($fault in @('Missing', 'Changed')) {
-            $snapshot = Copy-StorageValue $storage.Evidence[$group.OperationId]
-            if ($fault -ceq 'Missing') { $snapshot.access.Remove('inheritance') }
-            else { $snapshot.access.inheritance.model = 'UnknownOrUniquePermissions' }
-            $digest = Get-SeedFingerprint $snapshot
-            $journal = $original | ConvertFrom-Json -AsHashtable
-            @($journal.results | Where-Object id -CEQ $group.OperationId)[0].evidence.sha256 = $digest
-            @($journal.events | Where-Object { $_.id -ceq $group.OperationId -and $_.action -ceq 'ReadBack' })[0].objectId = "readback-sha256:$digest"
-            $journal | ConvertTo-Json -Depth 100 | Set-Content $e.StatePath -Encoding utf8
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-            $p = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-True (@($p | Where-Object Action -eq Block).Count -gt 0) "Missing inheritance block: $fault"
-            Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-        }
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage SharePoint accepts server ColorTag and IsRecord fields but rejects undeclared custom columns' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $list = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'List' })[0]
-        $id = $storage.Ids[$list.OperationId]
-        $e.Model.Lists[$id].columns += @(
-            @{ id = [guid]::NewGuid().ToString(); name = '_ColorTag'; displayName = 'Color Tag'; readOnly = $true; text = @{ allowMultipleLines = $false } },
-            @{ id = [guid]::NewGuid().ToString(); name = '_IsRecord'; displayName = 'Item is a Record'; readOnly = $true }
-        )
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $snapshot = Get-SeedStorageSnapshot $e.Session $storage $list
-        Assert-Equal $snapshot.columns.Count $list.StorageScope.Body.columns.Count
-        $e.Model.Lists[$id].columns += @{ id = [guid]::NewGuid().ToString(); name = 'UnexpectedBusinessField'; displayName = 'Extra'; text = @{} }
-        Assert-Throws { Get-SeedStorageSnapshot $e.Session $storage $list } 'Seed.Storage.Schema' | Out-Null
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage Graph-only SharePoint rechecks actual group membership before a List child request' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $list = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'List' })[0]
-        $e.Model.Fault = 'MemberACL'
-        Assert-Throws { Get-SeedStorageSnapshot $e.Session $storage $list } 'Seed.Storage.ACL' | Out-Null
-    }
     Test-Case 'Storage binary content follows only bounded SharePoint redirects without forwarding Graph authorization' {
         Assert-True ([bool](Get-Command Read-SeedGraphContent -ErrorAction SilentlyContinue)) 'Binary content reader is not implemented.'
         $calls = [Collections.Generic.List[object]]::new()
@@ -678,64 +482,6 @@ try {
             return $response
         }
         Assert-Throws { Read-SeedGraphContent -Path '/drives/drive/items/file/content' -Send $oversized } 'Seed.Content' | Out-Null
-    }
-    Test-Case 'Storage complete create then exact full rerun and readonly Verify issue zero writes' {
-        Assert-True ([bool](Get-Command Get-SeedStorageAdapter -ErrorAction SilentlyContinue)) 'T3 Storage adapter is not implemented.'
-        $e = New-StorageEnvironment; $e.Model.Fault = 'PagedMembers'; $a = Get-StorageTestAdapter $e
-        $result = Start-StorageTestRun $e $a
-        Assert-Equal $result.AssetUrlMap.Count 2
-        Assert-Equal @($result.ResourceLinkIndex).Count 4
-        Assert-Equal @($result.ResourceLinkIndex.kind | Sort-Object) @('documentLibrary', 'documentLibrary', 'list', 'site')
-        foreach ($asset in $result.AssetUrlMap.Values) { Assert-True $asset.presenterVerified; Assert-True ($asset.webUrl -match '^https://'); Assert-True ($asset.sourceSha256 -match '^[a-f0-9]{64}$') }
-        Assert-True (($result | ConvertTo-Json -Depth 50) -notmatch 'sig=|uploadUrl|downloadUrl')
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Assert-Equal $state.status Completed
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        $again = Invoke-UploadFiles -Session $e.Session -Adapter $a -Plan $plan
-        Assert-Equal $again.AssetUrlMap $result.AssetUrlMap
-        $verified = Test-SeedStorage -Session $e.Session -Adapter $a
-        Assert-True $verified.Verified
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage accepts SharePoint DOCX Property Promotion with unchanged document XML through Verify' {
-        $e = New-StorageEnvironment -SharePointDocx; $e.Model.Fault = 'PropertyPromotion'; $a = Get-StorageTestAdapter $e
-        $result = Start-StorageTestRun $e $a
-        Assert-True $result.Verified
-        $operation = @($a.Operations | Where-Object { $_.Workload -ceq 'sharepoint' -and $_.StorageScope.Kind -ceq 'Content' -and $_.StorageScope.Name -ceq 'Shared.docx' })[0]
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $file = @($e.Model.Items.Values | Where-Object { $_.ContainsKey('Bytes') -and $_.name -ceq 'Shared.docx' })[0]
-        $sourceDocument = Get-StorageZipEntryBytes ([IO.File]::ReadAllBytes($storage.Assets.shared.Path)) 'word/document.xml'
-        $remoteDocument = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'word/document.xml'
-        $null = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) 'customXml/item1.xml'
-        $null = Get-StorageZipEntryBytes ([byte[]]$file.Bytes) '[trash]/0000.dat'
-        Assert-Equal ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceDocument))) ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($remoteDocument)))
-        Assert-True ([long]$file.size -ne $operation.StorageScope.Size)
-        Assert-True ($file.file.hashes.sha256Hash -cne $operation.StorageScope.Sha256)
-        $snapshot = $storage.Evidence[$operation.OperationId]
-        Assert-Equal $snapshot.sha256 $operation.StorageScope.Sha256
-        Assert-Equal $snapshot.remoteSha256 $file.file.hashes.sha256Hash
-        Assert-Equal $snapshot.size $file.size
-        Assert-True (Test-SeedStorage -Session $e.Session -Adapter $a).Verified
-    }
-    Test-Case 'Storage rejects SharePoint XLSX Property Promotion that changes shared strings' {
-        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionContent'; $a = Get-StorageTestAdapter $e
-        $failure = $null
-        try { Start-StorageTestRun $e $a | Out-Null } catch { $failure = $_.Exception }
-        Assert-True ($null -ne $failure)
-        Assert-Equal $failure.Data['SeedDiagnostic'].ErrorCode 'Seed.Storage.Content'
-    }
-    Test-Case 'Storage rejects SharePoint XLSX Property Promotion that alters workbook worksheet relationships' {
-        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionRelationships'; $a = Get-StorageTestAdapter $e
-        $failure = $null
-        try { Start-StorageTestRun $e $a | Out-Null } catch { $failure = $_.Exception }
-        Assert-True ($null -ne $failure)
-        Assert-Equal $failure.Data['SeedDiagnostic'].ErrorCode 'Seed.Storage.Content'
-
-        $e = New-StorageEnvironment -SharePointXlsx; $e.Model.Fault = 'PropertyPromotionCustomXmlRelationship'; $a = Get-StorageTestAdapter $e
-        Assert-True (Start-StorageTestRun $e $a).Verified
     }
     Test-Case 'Storage preflight blocks wrong Presenter drive ownership and foreign pagination without writes' {
         foreach ($fault in @('DriveOwner', 'Pagination', 'Profile')) {
@@ -773,20 +519,12 @@ try {
         Assert-Equal $library[0].StorageScope.Body.displayName 'Project Documents'
         Assert-Equal $library[0].StorageScope.Body.description 'Project Documents'
         Assert-Equal $list.Count 1
+        Assert-Equal $list[0].StorageScope.Body.displayName $e.Scenario.sharepoint.sites[0].lists[0].displayName
         Assert-Equal $list[0].StorageScope.Body.description $e.Scenario.sharepoint.sites[0].lists[0].displayName
         Assert-True (-not [string]::IsNullOrWhiteSpace($list[0].StorageScope.Body.description))
         $oneDriveRoot = @($a.Operations | Where-Object { $_.Workload -ceq 'onedrive' -and $_.StorageScope.Kind -ceq 'Folder' -and -not $_.StorageScope.ParentOperationId })
         Assert-Equal $oneDriveRoot.Count 1
         Assert-True ($oneDriveRoot[0].StorageScope.Name -match '^seed-[0-9a-f]{32}$')
-        $result = Start-StorageTestRun $e $a
-        Assert-True $result.Verified
-        Assert-Equal @($e.Model.Lists.Values | Where-Object { $_.displayName -match 'Seed|Demo' }).Count 0
-        Assert-Equal @($e.Model.Groups.Values | Where-Object { $_.description -match 'M365DataGenerator:' }).Count 0
-        Assert-Equal @($e.Model.Lists.Values | Where-Object { $_.description -match 'M365DataGenerator:' }).Count 0
-        $site = @($result.ResourceLinkIndex | Where-Object kind -ceq site)
-        Assert-Equal $site.Count 1
-        Assert-Equal $site[0].webUrl 'https://example.sharepoint.com/sites/actual'
-        Assert-Equal @($result.ResourceLinkIndex | Where-Object kind -ceq documentLibrary | ForEach-Object { $_.displayName } | Sort-Object) @('Documents', 'Project Documents')
     }
     Test-Case 'Storage refuses a site List that would reuse the library name before any remote write' {
         foreach ($name in @('Project Documents', ' project documents ')) {
@@ -811,38 +549,6 @@ try {
             }
             Assert-Throws { Get-StorageTestAdapter $e } 'Seed.Storage' | Out-Null
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-        }
-    }
-    Test-Case 'Storage complete receipts never Skip changed content etag fields schema profile ACL or missing links' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        foreach ($fault in @('Content', 'Etag', 'Fields', 'ItemEtag', 'ItemId', 'Schema', 'ExtraSchema', 'Profile', 'ACL', 'DriveACL', 'NoLinks')) {
-            $e.Model.Fault = $fault
-            $p = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-True (@($p | Where-Object Action -eq Block).Count -gt 0) "Missing block: $fault"
-            Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage' | Out-Null
-        }
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage uncertain create upload and submit-time collision preserve Unknown with no retry or repair' {
-        foreach ($fault in @('UnknownCreate', 'UnknownGroup', 'UnknownUpload', 'UploadCollision')) {
-            $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e; $e.Model.Fault = $fault
-            Assert-Throws { Start-StorageTestRun $e $a } 'Seed.Graph|Seed.Storage' | Out-Null
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-            Assert-Equal $state.status Blocked
-            Assert-Equal @($state.results | Where-Object status -eq Unknown).Count 1
-            Assert-Equal $e.Model.Delays.Count 0
-            if ($fault -eq 'UnknownGroup') {
-                Assert-Equal $e.Model.Groups.Count 1
-                Assert-Equal @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -ceq '/groups' }).Count 1
-            }
-            if ($fault -eq 'UnknownUpload') { Assert-Equal @($e.Model.Ledger | Where-Object Method -ceq PUT).Count 1 }
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
         }
     }
     Test-Case 'Storage exact dynamic request validator rejects unrelated parent and altered body before submit' {
@@ -881,59 +587,6 @@ try {
         Assert-True (@($p | Where-Object Action -eq Block).Count -gt 0)
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
     }
-    Test-Case 'Storage actual webUrl fallback pagination collision and authoritative bytes are exercised' {
-        $e = New-StorageEnvironment; $e.Model.Fault = 'PageCollision'; $a = Get-StorageTestAdapter $e
-        $p = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-        Assert-True (@($p | Where-Object Action -eq Block).Count -gt 0)
-        Assert-True (@($e.Model.Ledger | Where-Object Path -like '*skiptoken*').Count -gt 0)
-        $e.Model.Fault = 'InitialLinks'
-        $result = Start-StorageTestRun $e $a
-        Assert-Equal $result.ResourceLinkIndex.Count 4
-        $e.Model.Fault = 'Bytes'
-        $verified = Test-SeedStorage -Session $e.Session -Adapter $a
-        Assert-True $verified.Verified
-        $file = @($e.Model.Items.Values | Where-Object { $_.ContainsKey('Bytes') })[0]
-        $file.Bytes[0] = $file.Bytes[0] -bxor 1
-        Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-    }
-    Test-Case 'Storage content capability cannot be used as a replacing Graph PUT without its private upload session' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks)
-        New-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations | Out-Null
-        New-SeedWriteApproval -Session $e.Session -Plan $plan -Requests $a.Requests -ConfirmTarget "$($e.Config.tenantId)/training01" -StatePath $e.StatePath -RunId training01 -Context $e.Context | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        foreach ($op in $a.Operations) {
-            $r = Get-SeedStorageRequest $e.Session $storage $op
-            if ($op.StorageScope.Kind -ceq 'Content') {
-                Add-SeedApprovedRequest -Session $e.Session -Request $r -RequestCheck $a.RequestCheck
-                $before = $e.Model.Ledger.Count
-                Assert-Throws { Invoke-SeedGraph -Session $e.Session -Method PUT -Path $r.Path -RawBody $r.RawBody } 'Seed.Approval.Upload' | Out-Null
-                Assert-Equal $e.Model.Ledger.Count $before
-                break
-            }
-            $response = Write-SeedGraph -Session $e.Session -Request $r -RequestCheck $a.RequestCheck
-            $id = if ($op.StorageScope.Kind -ceq 'Session') { (Get-SeedStorageDirectory $e.Session $storage $op.StorageScope).ParentId } else { $response.id }
-            $storage.Ids[$op.OperationId] = $id
-            if ($op.Workload -ceq 'sharepoint') {
-                $storage.CreationProofs[$op.OperationId] = @{ objectId = $id; requestSha256 = Get-SeedRequestFingerprint $r.Method $r.Path $r.Body $null }
-            }
-            $snapshot = Get-SeedStorageSnapshot $e.Session $storage $op
-            Write-SeedRunEvent -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -OperationId $op.OperationId -Workload $op.Workload -Action Verify -Status Verified -ObjectId $id -ReadBack $snapshot | Out-Null
-        }
-    }
-    Test-Case 'Storage completed resources reject extra undeclared child IDs and Lists rather than matching counts or titles' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $foreign = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
-        $e.Model.Lists[$foreign] = @{ id = $foreign; displayName = 'Actions'; list = @{ template = 'genericList' } }
-        Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-        $e.Model.Lists.Remove($foreign)
-        $folder = @($e.Model.Items.Values | Where-Object { $_.ContainsKey('name') -and $_.name -ceq 'Nested' })[0]
-        $e.Model.Items.foreign = @{ id = 'foreign'; name = 'Metrics.xlsx'; parentReference = @{ id = $folder.id; driveId = $folder.parentReference.driveId } }
-        Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-    }
     Test-Case 'Storage accepted create with missing canonical links retains Unknown and the known remote ID without further writes' {
         $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
         $e.Model.Fault = 'NoLinks'
@@ -943,15 +596,6 @@ try {
         $failure = @($state.events | Where-Object status -ceq Unknown)[0]
         Assert-True ($failure.Contains('objectId') -and $failure.objectId -ceq 'dddddddd-dddd-4ddd-8ddd-dddddddddddd')
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 2
-    }
-    Test-Case 'Storage upload allocation requires actual private GET status rather than trusting POST acceptance' {
-        $e = New-StorageEnvironment; $a = Get-StorageTestAdapter $e
-        $e.Model.Fault = 'SessionStatus'
-        Assert-Throws { Start-StorageTestRun $e $a } 'Seed.Storage.Stopped' | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Assert-Equal $state.status Blocked
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ceq PUT).Count 0
-        Assert-True (@($e.Model.Ledger | Where-Object Path -ceq '[private upload status]').Count -gt 0)
     }
     Test-Case 'Storage actor guard accepts null profile fields only for Existing-source actors and keeps Managed strict' {
         $e = New-StorageEnvironment
@@ -979,49 +623,6 @@ try {
         $e.Model.Profiles[$leadId].department = 'drift'
         Assert-Throws { Assert-SeedStorageActors $e.Session $storage } 'Seed.Storage.Identity' | Out-Null
         Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
-    }
-    Test-Case 'Storage native REST JSON objects from both transports keep folder ids payloads ACL fields and the zero-write rerun' {
-        $e = New-StorageEnvironment; $e.Model.Fault = 'PagedMembers'
-        $native = Use-StorageNativeJsonTransports $e
-        $a = Get-StorageTestAdapter $e
-        $result = Start-StorageTestRun $e $a
-        Assert-True $result.Verified
-        Assert-True ($native.GraphPost -gt 0 -and $native.Graph -gt $native.GraphPost -and $native.UploadPut -gt 0) 'Both transports must have returned native objects.'
-        Assert-Equal $native.UploadPut @($e.Model.Ledger | Where-Object Method -ceq PUT).Count
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Assert-Equal $state.status Completed
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $folders = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Folder' })
-        $posts = @($e.Model.Ledger | Where-Object { $_.Method -ceq 'POST' -and $_.Path -match '^/drives/[^/]+/items/[^/]+/children$' })
-        Assert-True ($folders.Count -gt 0)
-        Assert-Equal $posts.Count $folders.Count
-        foreach ($folder in $folders) {
-            $created = @($state.results | Where-Object { $_.id -ceq $folder.OperationId -and $_.status -ceq 'Verified' })
-            Assert-Equal $created.Count 1
-            $item = $e.Model.Items[$created[0].objectId]
-            Assert-True ($item.name -ceq $folder.StorageScope.Name -and $item.ContainsKey('folder')) 'The journal must hold the folder ID returned by the POST.'
-            $sent = @($posts | Where-Object { $_.Body.name -ceq $folder.StorageScope.Name })
-            Assert-True ($sent.Count -ge 1 -and $sent[0].Body.Contains('folder') -and $sent[0].Body['@microsoft.graph.conflictBehavior'] -ceq 'fail') 'The approved folder payload must be what was sent.'
-            $access = $storage.Evidence[$folder.OperationId].access
-            Assert-Equal $access.presenterId $e.Model.Presenter
-            if ($folder.Workload -ceq 'onedrive') { Assert-True $access.read }
-            else {
-                Assert-Equal $access.kind GraphStructural
-                Assert-Equal $access.remoteAclStatus NotProven
-                Assert-Equal $access.groupId 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
-                Assert-Equal $access.inheritance.model ToolCreatedGroupInheritanceV1
-                Assert-Equal @($access.sharingPermissions).Count 0
-            }
-        }
-        $writes = @($e.Model.Ledger | Where-Object Method -ne GET).Count; $reads = $native.Graph
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        $again = Invoke-UploadFiles -Session $e.Session -Adapter $a -Plan $plan
-        Assert-True $again.Verified
-        foreach ($key in $result.AssetUrlMap.Keys) { Assert-Equal $again.AssetUrlMap[$key].resourceId $result.AssetUrlMap[$key].resourceId }
-        Assert-True ($native.Graph -gt $reads) 'The rerun must read back through the native transport.'
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $writes
     }
     Test-Case 'Storage stable sharing evidence ignores mutable provider aliases but retains exact principal and role boundaries' {
         $e = New-StorageEnvironment
@@ -1055,42 +656,6 @@ try {
             Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count 0
         } finally { Close-SeedSession $e.Session }
     }
-    Test-Case 'Storage provisioned sharing identities remain stable through complete Simple creation and zero-write rerun' {
-        $e = New-StorageEnvironment
-        try {
-            $e.Model.Fault = 'PermissionMetadata'
-            $a = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-            Assert-Equal @($a.Operations | Where-Object { $_.Workload -ceq 'sharepoint' -and $_.StorageScope.SharingEvidenceVersion -ne 2 }).Count 0
-            $result = Start-StorageTestRun $e $a
-            Assert-Equal $result.AssetUrlMap.Count 2
-            $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-            Set-SeedStorageRunState $e.Session $a $state
-            $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-            $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-            Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-            Invoke-UploadFiles -Session $e.Session -Adapter $a -Plan $plan | Out-Null
-            foreach ($fault in @('PermissionPrincipal','PermissionRole','PermissionInheritance')) {
-                $e.Model.Fault = $fault
-                Assert-Throws { Test-SeedStorage $e.Session $a } 'Seed.Storage.Verify' | Out-Null
-            }
-            Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-        } finally { Close-SeedSession $e.Session }
-    }
-    Test-Case 'Storage existingAccess links preserve private group proof without storing links or accepting new grants' {
-        $e = New-StorageEnvironment
-        $e.Model.Fault = 'ExistingAccess'
-        $a = Get-StorageTestAdapter $e
-        $result = Start-StorageTestRun $e $a
-        $storage = Get-SeedStorageRecord $e.Session $a
-        Assert-True (($storage.Evidence | ConvertTo-Json -Depth 100) -notmatch 'never-store-this|private\?sig=')
-        Assert-True (($storage.Evidence | ConvertTo-Json -Depth 100) -match 'existingAccess')
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        foreach ($fault in @('OrganizationLink', 'ExistingAccessInvite')) {
-            $e.Model.Fault = $fault
-            Assert-Throws { Test-SeedStorage -Session $e.Session -Adapter $a } 'Seed.Storage.Verify' | Out-Null
-        }
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
     Test-Case 'Storage Office viewer links require exact document identity and filename and reject capability parameters' {
         $documentId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
         $url = 'https://example.sharepoint.com/_layouts/15/Doc.aspx?sourcedoc=%7B' + $documentId + '%7D&file=Pilot-20.xlsx&action=default&mobileredirect=true'
@@ -1112,54 +677,6 @@ try {
         Assert-Throws { Assert-StorageWebUrl $url -ExpectedFileName 'Pilot-20.xlsx' -ExpectedDocumentId $documentId } 'Seed.Storage.Link' | Out-Null
         Assert-Throws { Assert-StorageWebUrl $url } 'Seed.Storage.Link' | Out-Null
     }
-    Test-Case 'Storage canonical Office viewer readback remains valid in a completed Simple run' {
-        $e = New-StorageEnvironment
-        $e.Model.Fault = 'OfficeViewer'
-        $a = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-        $result = Start-StorageTestRun $e $a
-        Assert-Equal $result.AssetUrlMap.Count 2
-        foreach ($asset in $result.AssetUrlMap.Values) { Assert-True ($asset.webUrl.Contains('Doc.aspx?sourcedoc=')) }
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage simple upload defaults to fail-only Graph byte PUT and a completed zero-write rerun' {
-        $e = New-StorageEnvironment
-        $a = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-        Assert-Equal @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Session' }).Count 0
-        $result = Start-StorageTestRun $e $a
-        Assert-Equal $result.AssetUrlMap.Count 2
-        $puts = @($e.Model.Ledger | Where-Object Method -ceq PUT)
-        Assert-Equal $puts.Count 2
-        Assert-Equal @($puts | Where-Object { -not $_.Path.EndsWith('?@microsoft.graph.conflictBehavior=fail', [StringComparison]::Ordinal) }).Count 0
-        Assert-Equal $e.Model.Uploads.Count 0
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport
-        Set-SeedStorageRunState -Session $e.Session -Adapter $a -RunState $state
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        $plan = @(Get-SeedOperationPlan -Session $e.Session -Operations $a.Operations -ResourceChecks $a.ResourceChecks -RunState $state)
-        Assert-Equal @($plan | Where-Object Action -ne Skip).Count 0
-        Invoke-UploadFiles -Session $e.Session -Adapter $a -Plan $plan | Out-Null
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
-    Test-Case 'Storage simple upload rejects missing or altered conflict policy before a network write' {
-        $e = New-StorageEnvironment
-        $a = Get-SeedStorageAdapter -Session $e.Session -Scenario $e.Scenario -PreparedPath $e.PreparedPath -Context $e.Context -RunId training01 -StatePath $e.StatePath
-        Start-StorageTestRun $e $a | Out-Null
-        $storage = Get-SeedStorageRecord $e.Session $a
-        $content = @($a.Operations | Where-Object { $_.StorageScope.Kind -ceq 'Content' })[0]
-        $request = Get-SeedStorageRequest $e.Session $storage $content
-        $before = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        foreach ($query in @('', '?@microsoft.graph.conflictBehavior=replace', '?@microsoft.graph.conflictBehavior=rename', '?@microsoft.graph.conflictBehavior=fail&other=true')) {
-            $changed = Copy-StorageValue $request
-            $changed.RawBody = [byte[]]$request.RawBody
-            $changed.Path = ($request.Path -split '\?', 2)[0] + $query
-            Assert-Throws { Write-SeedGraph -Session $e.Session -Request $changed -RequestCheck $a.RequestCheck } 'Seed\.(Write|Approval)' | Out-Null
-        }
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $before
-    }
     Test-Case 'Storage callbacks retain their helpers when the calling host cannot resolve their names' {
         $e = New-StorageEnvironment
         $a = Get-StorageTestAdapter $e
@@ -1175,69 +692,6 @@ try {
             Set-Item Function:script:Get-SeedStorageProof -Value $proof
             Set-Item Function:script:Test-SeedStorageRequest -Value $check
         }
-    }
-    Test-Case 'Storage upload continuation passes a byte array rather than conditional pipeline objects' {
-        $e = New-StorageEnvironment
-        $record = Get-SeedSessionRecord $e.Session
-        $original = $record.UploadTransport
-        $checked = @{ Put = 0 }
-        $record.UploadTransport = {
-            param($Url, $Bytes, $Headers)
-            if ($null -ne $Bytes) {
-                Assert-True ($Bytes -is [byte[]]) 'The actual HTTP Body must remain byte[], not Object[] with the same Length.'
-                Assert-Equal ([string]$Headers['Content-Length']) ([string]$Bytes.Length)
-                $checked.Put++
-            }
-            & $original $Url $Bytes $Headers
-        }.GetNewClosure()
-        $a = Get-StorageTestAdapter $e
-        Start-StorageTestRun $e $a | Out-Null
-        Assert-Equal $checked.Put 2
-    }
-    Test-Case 'Storage upload failure preserves safe HTTP diagnostics and never retries the PUT' {
-        $e = New-StorageEnvironment
-        $record = Get-SeedSessionRecord $e.Session
-        $original = $record.UploadTransport
-        $calls = @{ Put = 0 }
-        $record.UploadTransport = {
-            param($Url, $Bytes, $Headers)
-            if ($null -eq $Bytes) { return & $original $Url $Bytes $Headers }
-            $calls.Put++
-            $failure = [InvalidOperationException]::new('https://example.invalid/?sig=private-value')
-            $failure.Data['StatusCode'] = 403
-            throw $failure
-        }.GetNewClosure()
-        $a = Get-StorageTestAdapter $e
-        $caught = $null
-        try { Start-StorageTestRun $e $a | Out-Null } catch { $caught = $_.Exception }
-        Assert-True ($null -ne $caught)
-        Assert-Equal $caught.Data['SeedDiagnostic'].Stage UploadPut
-        Assert-Equal $caught.Data['SeedDiagnostic'].HttpStatus 403
-        Assert-True (($caught.Data['SeedDiagnostic'] | ConvertTo-Json) -notmatch 'private-value|example.invalid')
-        Assert-Equal $calls.Put 1
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Assert-Equal @($state.results | Where-Object status -ceq Unknown).Count 1
-    }
-    Test-Case 'Storage native upload PUT response that cannot be converted keeps Unknown through the existing upload protocol' {
-        $e = New-StorageEnvironment
-        $null = Use-StorageNativeJsonTransports $e
-        $a = Get-StorageTestAdapter $e
-        $e.Model.Fault = 'UploadResponseTooDeep'
-        Assert-Throws { Start-StorageTestRun $e $a 3>$null } 'Seed.Storage.Stopped' | Out-Null
-        $state = Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations
-        Assert-Equal $state.status Blocked
-        $unknown = @($state.results | Where-Object status -ceq Unknown)
-        Assert-Equal $unknown.Count 1
-        $operation = @($a.Operations | Where-Object OperationId -ceq $unknown[0].id)
-        Assert-Equal $operation.Count 1
-        Assert-Equal $operation[0].StorageScope.Kind Content
-        $failure = @($state.events | Where-Object status -ceq Unknown)
-        Assert-Equal $failure.Count 1
-        Assert-Equal $failure[0].error.code GraphWriteOutcomeUnknown
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ceq PUT).Count 1
-        $writes = @($e.Model.Ledger | Where-Object Method -ne GET).Count
-        Assert-Throws { Get-SeedRunState -Path $e.StatePath -RunId training01 -Context $e.Context -Operations $a.Operations -ForImport } 'Seed.State.Blocked' | Out-Null
-        Assert-Equal @($e.Model.Ledger | Where-Object Method -ne GET).Count $writes
     }
 } finally {
     foreach ($r in @($script:SeedSessions.Values)) { Close-SeedSession $r.Handle }

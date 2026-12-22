@@ -18,7 +18,7 @@ pwsh -NoProfile -File .\Invoke-M365Demo.ps1 -Mode Validate -PackPath .\tests\fix
 uv run --offline --no-sync python -m pytest -q --tb=short -p no:cacheprovider
 .\.venv\Scripts\python.exe -m pytest -q tests/python/test_contract.py::test_valid_pack_and_cli --tb=short -p no:cacheprovider
 pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Unit.ps1 -Area All
-pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Unit.ps1 -Area Storage -CaseName 'provisioning 403 stops'
+pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Unit.ps1 -Area Storage -CaseName 'bounded SharePoint redirects'
 pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Integration.ps1
 ```
 
@@ -37,4 +37,5 @@ pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Integration.ps1
 - 不修改 `schemas\*.schema.json` 或 validator 來略過缺素材、錯誤 hash 或其他 validation failure。
 - 執行結果以 `ExitCode`／`Status` 為準，不要只憑 `Seed.*` 錯誤碼判斷有沒有寫入。
 - `Test-Unit.ps1` 選到零案例仍 exit 0，要看 `Passed` 數。
+- 完整建立流程案例放 `Test-Integration.ps1` 或 `*.Integration.ps1`，不放 `*.Tests.ps1`。
 - `*.py`、`*.json` 使用 LF；不為方便新增第二套資料契約、emails／YAML／Graph ID 格式。
