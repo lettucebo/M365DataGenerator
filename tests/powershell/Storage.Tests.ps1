@@ -75,7 +75,7 @@ function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePoi
         [IO.File]::WriteAllBytes((Join-Path $dir 'source.xlsx'), $xlsxBytes)
     }
     $c = Get-Content (Join-Path $root 'tests\fixtures\managed-config.json') -Raw | ConvertFrom-Json -AsHashtable
-    $s = Get-Content (Join-Path $root 'tests\fixtures\scenario.json') -Raw | ConvertFrom-Json -AsHashtable
+    $s = Get-Content (Join-Path $root 'tests\fixtures\scenario.json') -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     $s.Remove('outlook'); $s.Remove('teams')
     if ($ListDisplayName) { $s.sharepoint.sites[0].lists[0].displayName = $ListDisplayName }
     $s.onedrive.drives[0].ownerRole = 'Presenter'
@@ -100,7 +100,7 @@ function New-StorageEnvironment([string]$ListDisplayName = '', [switch]$SharePoi
     $s | ConvertTo-Json -Depth 100 | Set-Content $scenarioPath -Encoding utf8
     & (Join-Path $root '.venv\Scripts\python.exe') (Join-Path $root 'generator\build_scenario.py') --pack $scenarioPath --personas (Join-Path $root 'tests\fixtures\personas.json') --output (Join-Path $dir 'prepared') | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Storage fixture build failed.' }
-    $s = Get-Content (Join-Path $dir 'prepared\scenario.json') -Raw | ConvertFrom-Json -AsHashtable
+    $s = Get-Content (Join-Path $dir 'prepared\scenario.json') -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     $m = Get-Content (Join-Path $dir 'prepared\prepared-manifest.json') -Raw | ConvertFrom-Json -AsHashtable
     $presenter = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
     $alice = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'; $bob = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
