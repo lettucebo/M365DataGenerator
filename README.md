@@ -25,7 +25,7 @@ Existing 目前只有離線模型測試，**沒有任何真實人員被檢查或
 
 ## 快速開始：只做離線 fixture 驗證
 
-在專案根目錄執行；需要 PowerShell **7.5+**、Python >=3.11、`uv`。
+在專案根目錄執行；需要 PowerShell **7.5+**、Python >=3.15、`uv`。
 已有 `.venv` 且依賴齊備時**不安裝／不 restore**：
 
 ```powershell
@@ -44,10 +44,10 @@ Existing 的公開配對同樣可離線驗證（pack 與 scenario 必須成對�
 
 ### 首次環境建置與回歸
 
-只在首次缺依賴或 manifest 變更、且已允許套件網路存取後，於工作站執行：
+只在首次缺依賴或 manifest 變更、且已允許套件網路存取後，於工作站執行（低於 3.15 的舊 `.venv` 改加 `--clear` 重建）：
 
 ```powershell
-uv venv .venv
+uv venv --python 3.15 .venv
 uv pip sync --python .\.venv\Scripts\python.exe .\dev.lock --require-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/
 ```
 
@@ -60,8 +60,8 @@ secret 只從設定所指定的 process 環境變數讀取，不寫入 config。
 更新依賴時：
 
 ```powershell
-uv pip compile .\pyproject.toml --python-version 3.11 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\requirements.lock
-uv pip compile .\pyproject.toml --group dev --python-version 3.11 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\dev.lock
+uv pip compile .\pyproject.toml --python-version 3.15 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\requirements.lock
+uv pip compile .\pyproject.toml --group dev --python-version 3.15 --generate-hashes --index-url https://packagefeedproxy.microsoft.io/pypi/simple/ --output-file .\dev.lock
 ```
 
 ```powershell
