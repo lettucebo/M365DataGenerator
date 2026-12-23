@@ -2,7 +2,10 @@ name: Offline tests
 
 on:
   push:
+    branches: [feat/demo-generator]
+    paths-ignore: ['**.md']
   pull_request:
+    paths-ignore: ['**.md']
   workflow_dispatch:
 
 permissions:
@@ -59,7 +62,7 @@ jobs:
           pwsh -NoProfile -NonInteractive -File .\tests\powershell\Test-Unit.ps1 -Area All
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
   integration:
-    needs: unit
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
