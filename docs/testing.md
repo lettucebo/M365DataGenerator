@@ -145,8 +145,16 @@ Personas 保留整批確認、寫入、Unknown 不重試等模型回歸，另驗
 
 ## 6. CI 與鎖定依賴
 
-`.github\workflows\test.yml` 有兩個 `windows-latest` job：先跑 `unit`，再以
-`needs: unit` 執行 `integration`，兩者皆設定 `timeout-minutes: 60`。
+`.github\workflows\test.yml` 有兩個 `windows-latest` job（`unit`、`integration`），
+逾時皆為 60 分鐘；適用時平行執行，且 `integration` 不使用 `needs: unit`。
+
+- PR：只執行 `unit`；僅改動 `*.md` 的 PR 不觸發 workflow。
+- push 到 `feat/demo-generator`（包含合併，且至少含非 `*.md` 變更）或手動
+  dispatch：執行 `unit` 與 `integration`。
+- 其他分支的 push 或僅改動 `*.md` 的 PR／push：不觸發 workflow。
+
+若 PR 觸及 `engine` 或已發布資產，合併前應在該分支以
+`gh workflow run test.yml --ref <分支>` 手動執行 integration 驗證。
 
 1. `unit`：`uv venv` 並以 `dev.lock`／`uv pip sync --require-hashes` 從官方
    `https://pypi.org/simple/` 還原 runtime＋pytest；解析所有 engine／tests／root PowerShell entry（需要 7.5+）、Python compileall、
