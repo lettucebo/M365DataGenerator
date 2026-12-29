@@ -159,21 +159,18 @@ pwsh -NoProfile -File .\Invoke-M365Demo.ps1 -Mode Validate --personas-only -Pers
 `personas.packPath`／`bindingPath` 則以 **config 所在目錄**為基準，均採 literal path。
 
 Config 1.0（Managed）的最小 schema 調整：root 僅共同要求
-`schemaVersion/tenantId/presenterUpn`；各欄位的型別、巢狀 required 與未知欄位拒絕不變。
+`schemaVersion/tenantId/presenterUpn/clientId/clientSecretEnvironmentVariable`；各欄位的型別、巢狀 required 與未知欄位拒絕不變。
 Config 1.1（Existing）以 `personas.accountSource:"Existing"` 與 `accountMappings`（personaId→既有 UPN）
 取代 `accountPrefix/userDomain/usageLocation/licenseProfiles`，其餘共同欄位相同；
 config 與 public pack 的來源必須一致，Existing 與 Managed 不會混用。
-入口另外要求資料模式的 `clientId/clientSecretEnvironmentVariable/personas/runId`，
-初始化要求完整 `personas`，Inspect 不要求 seed app／secret／人員素材。
-`adminAuth` 可省略；省略 clientId 使用 pinned SDK 的真正預設 client，
-省略 operator 則用選定的 Presenter，顯式 operator 不被替換。
+入口另外要求資料模式的 `personas/runId`，初始化要求完整 `personas`，Inspect 不要求人員素材。
+新設定不需要 `adminAuth`；舊設定的 `adminAuth.clientId` 若有填必須等於頂層 `clientId`，
+`adminOperatorUpn` 只作為保護帳號。
 Schema 改變會使先前 prepared package 的 schema fingerprint 不相符；不遷移或覆寫。
 
-管理模式僅載入 `Microsoft.Graph.Authentication 2.36.1`，使用 process device code；
-production 禁用 `-NonInteractive`。Existing 的管理 delegated scopes 是
-`User.Read.All, User.ReadWrite.All, RoleManagement.Read.Directory`（Managed 另含照片、授權、網域 scopes）。
-資料模式使用 app-only `.default`，先驗 token／
-既有 Presenter，再依實際選取 workload 驗 application roles，絕不混用管理 token。
+所有連線模式（含管理模式）都使用同一 App 的 app-only `.default`。管理模式在連線時就驗該 Mode 的
+application roles；資料模式連線時先驗 `User.Read.All`，讀回既有 Presenter 後再依實際選取 workload
+驗 roles（清單見 [getting-started](docs/getting-started.md)）。`InitializePersonas` 禁用 `-NonInteractive`。
 SharePoint 檔案的實際 `/drives` 寫入另外要求 `Files.ReadWrite.All`。
 初始化必須確認完整 diff 的 `tenantId/instanceId` **及**當前 fingerprint（Existing 另須
 `DemoAccountAcknowledged`）；
@@ -259,7 +256,7 @@ Existing 的 personas／config／binding 為 `"1.1"`（同一份 schema 以 vers
   number 必須有限且絕對值不超過 `1e308`。
 * **Private config**：依 `config.json.example`（Existing 1.1）或 `tests\fixtures\managed-config.json`（Managed 1.0）；只引用
   `clientSecretEnvironmentVariable`，沒有明文 clientSecret。
-  optional `adminAuth` 的 `clientId/adminOperatorUpn` 可分別省略，採上述模式預設值。
+  optional `adminAuth` 僅供舊設定相容（見 CLI 段落）。
 * **Private binding**：root 為
   `tenantId/packId/version/fingerprint/instanceId/users/status/serviceStatus`。
   `fingerprint` 是下述 Persona Pack fingerprint。
